@@ -8230,13 +8230,16 @@ function renderPrivacyPage() {
   <h2>How We Use It</h2>
   <p>To run your account, show your content, moderate the community, prevent abuse, and improve the site. Your email is never published. We do not sell your data, use it for advertising, or track you across other companies&rsquo; apps and websites.</p>
   <h2 id="ai">AI Features (OpenAI)</h2>
-  <p>Optional AI features (Poker Profile generation, Poker Wildlife alter ego, AI personality, story rewrites and The Rail &ldquo;Rewrite with ATM AI&rdquo;) send the text you enter for that feature to OpenAI, a third-party AI provider, only when you tap the button for it. We do not send your email address. OpenAI processes it to return the generated text under its API terms.</p>
+  <p>Optional AI features (Poker Profile generation, Poker Wildlife alter ego, AI personality, story rewrites and The Rail &ldquo;Rewrite with ATM AI&rdquo;) send the text you enter for that feature to OpenAI, a third-party AI provider, only when you tap the button for it. We do not send your email address. OpenAI processes it to return the generated text under its API terms. Each AI feature asks for your permission first, with a checkbox naming OpenAI, and we record that consent.</p>
+  <p><strong>Reporting AI output:</strong> every AI result has a &ldquo;Report&rdquo; button. A report stores a short excerpt of the AI text, the feature it came from and any note you add, so our moderators can review it. If you are not signed in, we store a one-way hashed identifier derived from your IP address instead of your account.</p>
   <h2>Service Providers</h2>
   <p>We share data only with providers that run the service for us: Railway (hosting and database), Resend (sign-in emails), OpenAI (AI features, as above), Cloudinary (image hosting), Google Firebase (the website chat room and website analytics only) and IP-geolocation providers (website analytics and consent records).</p>
   <h2>Cookies and Local Storage</h2>
   <p>We use an essential sign-in cookie (atm_session) and, for administrators, an admin session cookie. Your light/dark theme choice and similar preferences are kept in your browser&rsquo;s local storage. No advertising cookies are used.</p>
   <h2>Consent Logs</h2>
   <p>Consent records are retained as a legal compliance requirement, including after account deletion.</p>
+  <h2>App Store Review Accounts</h2>
+  <p>We may give app store reviewers (Apple, Google) a temporary, revocable sign-in pass for a dedicated test account. Anything a review account posts is visible only to that account and is never shown to other users.</p>
   <h2>Deleting Your Account and Data</h2>
   <p>Delete your account any time from My ATM &rarr; Delete my account, or at <a href="/account/delete">atmwithnopin.com/account/delete</a>. This permanently deletes your account, your Poker Profile and any older Poker Profiles submitted with your verified email address, the photos uploaded to those profiles, your Fish Tank posts, replies and likes, blocks, the reports you filed and your sessions. Photos are removed from our image storage automatically, usually within an hour, and in any case within 30 days. We keep consent records (above) and anonymous Rail posts (not linked to accounts). You can also email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> to request deletion of a Rail post or any other data.</p>
   <h2>Age</h2>

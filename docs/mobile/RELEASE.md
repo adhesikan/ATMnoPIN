@@ -1,0 +1,78 @@
+# Release plan: security hotfix, then the mobile feature branch
+
+Nothing here has been run against production. Every production step needs the owner's explicit approval and is run by the owner.
+
+## Branches
+
+| Branch | Base | Purpose | Ships when |
+|---|---|---|---|
+| `hotfix/static-allowlist-admin-ratelimit` | `main` @ 9294f44 | Stop serving internal files; rate-limit and constant-time admin login; placeholder `.env.example` | **First**, on its own, as soon as approved. Runbook: `docs/security/HOTFIX-2026-12-static-files-admin-login.md` (on the hotfix branch) |
+| `feature/mobile-phase1` | `main` + hotfix merged in (commit 9777ed6) | Server changes for the apps + `mobile/` + CI | **Second**, after the hotfix is live, legal review is done and the store accounts exist |
+
+### Reconciliation
+
+1. The hotfix is already merged into `feature/mobile-phase1`; `isPublicStaticPath()` is identical on both.
+2. After the hotfix merges to `main`: `git checkout feature/mobile-phase1 && git merge origin/main` should be conflict-free (same commits). Re-run the suites.
+3. If the hotfix changes during review, merge the hotfix branch into the feature branch again (never rebase either branch; no history rewrites).
+4. The feature branch is then merged to `main` with `--no-ff` (or a PR), so each can be reverted independently.
+
+## What deploying the feature branch changes for the live website
+
+- **New tables** (created at startup with `CREATE TABLE IF NOT EXISTS`, no migration, no change to existing rows): `content_reports`, `user_blocks`, `user_terms_acceptance`, `media_deletion_queue`, `player_submission_tombstones`, `review_accounts`, `review_passes`.
+- **`saveSubmissions` rewrite:** upserts and deletes only rows that the caller loaded and removed (was: delete all + re-insert). Covered by all suites on SQLite and Postgres.
+- **Every existing user must accept the updated Terms** (21+, version 2026-12) once before posting, replying, liking or using the AI profile creator. Reading, reporting and blocking still work. This is visible to all current users on the first visit after deploy.
+- **AI features** now need an explicit OpenAI-consent checkbox. Admin "generate profile" is refused for profiles whose owner never consented (409).
+- Reports, blocks, the objectionable-term filter, account deletion, AI-output reports, photo-cleanup queue, review accounts, privacy/terms v1.1 (with the counsel-review banners still shown).
+- **Optional new env vars** (set by the owner in Railway, never committed): `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` (signed deletion of Cloudinary photos on account deletion). Without them Cloudinary deletions wait in the admin queue.
+
+## Backup (owner, before the feature deploy)
+
+Railway → Postgres service → **Backups** → create a manual backup, or locally (copy `DATABASE_URL` from Railway → Postgres → Variables yourself; don't paste it anywhere else):
+
+```sh
+read -rs DBURL   # paste, Enter
+pg_dump --format=custom --no-owner "$DBURL" -f "atm-backup-$(date +%Y%m%d-%H%M).dump"; unset DBURL
+pg_restore --list atm-backup-*.dump | head   # sanity check the file
+```
+
+Keep the file off the repo and off shared drives.
+
+## Deploy commands (feature branch; only after approval)
+
+```sh
+cd /Users/dhesi/ATMnoPIN-mobile
+git fetch origin
+git merge origin/main                        # must be a no-op or trivial after the hotfix
+for t in scripts/smoke-*.js; do node "$t" || echo "FAILED: $t"; done
+SMOKE_PG_URL=postgresql://postgres@localhost:55432/postgres \
+  sh -c 'for t in scripts/smoke-*.js; do node "$t" || echo "FAILED: $t"; done'   # optional local PG
+git push origin feature/mobile-phase1        # CI: Web tests (SQLite + Postgres)
+
+cd /Users/dhesi/ATMnoPIN
+git checkout main && git pull --ff-only origin main
+git merge --no-ff origin/feature/mobile-phase1 -m "Merge mobile app readiness (server + mobile/)"
+git push origin main                         # Railway deploys main in ~60 s
+```
+
+Note the active Railway deployment (commit) before pushing.
+
+### Post-deploy checks (read-only, plus your own account)
+
+```sh
+for p in / /blog /stories/poker-wildlife /community /community-wall /login /terms /privacy /community-guidelines /account/delete; do
+  printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://atmwithnopin.com$p")"; done   # 200 (or 302 for /account/delete)
+for p in /server.js /package.json /.env.example /mobile/package.json /docs/mobile/RELEASE.md; do
+  printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://atmwithnopin.com$p")"; done   # 404
+```
+
+Then with your own account: sign in, accept the updated Terms, then post, reply and like once (delete the test post from admin afterwards), open `/admin` → Reports (photo cleanup and review access sections render). Railway logs: `ATM is open on port`, no `[saveSubmissions]` errors, no 5xx spike.
+
+## Rollback
+
+- **Code:** Railway → Deployments → previous deployment → **Redeploy**, or `git revert -m 1 <merge-commit> && git push origin main`.
+- **Data:** the new tables are additive and unused by the old code, so a code rollback is safe without touching the database. Leave them in place. Restore from the backup only if data was damaged (owner decision; `pg_restore --clean` into a new database first and compare).
+- Rolling back after users accepted the updated Terms loses nothing: acceptance rows stay and apply again on redeploy.
+
+## Store release (after the feature deploy)
+
+See PHASE2.md: Apple Developer / Play Console accounts, signing secrets, TestFlight / internal testing, device testing, store forms (COMPLIANCE.md), review account (COMPLIANCE.md "App Review access").

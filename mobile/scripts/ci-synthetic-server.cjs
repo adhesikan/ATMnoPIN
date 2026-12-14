@@ -63,6 +63,17 @@ iframe{width:10px;height:10px;border:0}</style></head>
   var C = window.Capacitor;
   var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
   function err(e) { return String((e && (e.code || e.message)) || e); }
+  // iOS Capacitor drops calls to unregistered plugins without answering, so
+  // every native call is bounded: 'no-answer' means the call was not served.
+  function settle(p, ms) {
+    return Promise.race([
+      Promise.resolve(p).then(function (v) { return { state: 'resolved', value: v }; }, function (e) { return { state: 'rejected', error: err(e) }; }),
+      sleep(ms).then(function () { return { state: 'no-answer' }; }),
+    ]);
+  }
+  var reported = false;
+  function report() { if (reported) return Promise.resolve(); reported = true; return post('/__ci/report', R); }
+  setTimeout(function () { R.watchdog = true; report().then(function () { location.replace("/"); }); }, 45000);
   function raw(callbackId) {
     var msg = { type: 'message', callbackId: callbackId, pluginId: 'Share', methodName: 'canShare', options: {} };
     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bridge) window.webkit.messageHandlers.bridge.postMessage(msg);
@@ -78,9 +89,13 @@ iframe{width:10px;height:10px;border:0}</style></head>
     if (C) {
       R.app_plugin_available = !!C.isPluginAvailable('App');
       R.share_plugin_available = !!C.isPluginAvailable('Share');
-      try { var v = await C.nativePromise('Share', 'canShare', {}); R.share_can_share = !!(v && v.value); } catch (e) { R.share_can_share_error = err(e); }
-      try { await C.nativePromise('App', 'getInfo', {}); R.app_call = 'resolved'; } catch (e) { R.app_call = 'rejected:' + err(e); }
-      try { await C.nativePromise('Filesystem', 'readdir', { path: '/' }); R.fs_call = 'resolved'; } catch (e) { R.fs_call = 'rejected:' + err(e); }
+      var sh = await settle(C.nativePromise('Share', 'canShare', {}), 5000);
+      R.share_can_share = sh.state === 'resolved' && !!(sh.value && sh.value.value);
+      if (sh.state !== 'resolved') R.share_can_share_error = sh.state + (sh.error ? ':' + sh.error : '');
+      var ap = await settle(C.nativePromise('App', 'getInfo', {}), 3000);
+      R.app_call = ap.state + (ap.error ? ':' + ap.error : '');
+      var fsr = await settle(C.nativePromise('Filesystem', 'readdir', { path: '/' }), 3000);
+      R.fs_call = fsr.state + (fsr.error ? ':' + fsr.error : '');
       var seen = [];
       var orig = C.fromNative;
       C.fromNative = function (res) {
@@ -88,6 +103,7 @@ iframe{width:10px;height:10px;border:0}</style></head>
         return orig.apply(this, arguments);
       };
       try { raw('probe-main'); } catch (e) { R.main_raw_error = err(e); }
+      for (var k = 0; k < 20 && seen.indexOf('probe-main') < 0; k++) await sleep(100);
       var frameMsg = null;
       window.addEventListener('message', function (ev) { if (ev.data && ev.data.frame) frameMsg = ev.data; });
       document.getElementById('foreign').src = 'http://127.0.0.1:${FOREIGN_PORT}/frame';
@@ -99,7 +115,7 @@ iframe{width:10px;height:10px;border:0}</style></head>
     var st = getComputedStyle(document.getElementById('probe'));
     R.safe_top = parseFloat(st.paddingTop) || 0;
     R.safe_bottom = parseFloat(st.paddingBottom) || 0;
-    await post('/__ci/report', R);
+    await report();
     var mode = {};
     try { mode = await (await fetch('/__ci/mode')).json(); } catch (_) {}
     if (mode.external) {
@@ -130,6 +146,7 @@ const siteHandlers = app.server.listeners('request');
 app.server.removeAllListeners('request');
 app.server.on('request', (req, res) => {
   const p = String(req.url || '').split('?')[0];
+  if (p.startsWith('/__ci/')) log(`${req.method} ${p} app=${String(req.headers['user-agent'] || '').includes(app.NATIVE_APP_UA_MARKER) ? 1 : 0}`);
   if (p === '/__ci/bridge') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(BRIDGE_PAGE);

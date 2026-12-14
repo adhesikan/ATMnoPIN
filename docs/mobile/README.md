@@ -1,6 +1,6 @@
 # ATM with No PIN mobile apps
 
-Capacitor 9 iOS and Android apps for atmwithnopin.com. Read [ARCHITECTURE.md](ARCHITECTURE.md) for how they work and [COMPLIANCE.md](COMPLIANCE.md) for store policy and privacy answers. Phase 2 (accounts, signing, TestFlight, Play testing, submission) is in [PHASE2.md](PHASE2.md).
+Capacitor 9 iOS and Android apps for atmwithnopin.com. Read [ARCHITECTURE.md](ARCHITECTURE.md) for how they work (including Capacitor's support status and the fallback), [COMPLIANCE.md](COMPLIANCE.md) for store policy, privacy and age answers, [RELEASE.md](RELEASE.md) for branches, deploy, backup and rollback, [MODERATION.md](MODERATION.md) for the daily moderation routine and [LEGAL-REVIEW.md](LEGAL-REVIEW.md) for counsel. Phase 2 (accounts, signing, TestFlight, Play testing, submission) is in [PHASE2.md](PHASE2.md).
 
 Railway never builds or installs `mobile/`. The web deploy is `node server.js` at the repo root.
 
@@ -15,7 +15,7 @@ mobile/
   scripts/ci-synthetic-server.cjs  CI-only local server with synthetic data
   assets/                    icon source (icon-source.svg → logo.png 1024²)
   android/  ios/             native projects (committed)
-app-shell.js                 site-side native layer (share, back, in-app exclusions)
+app-shell.js                 site-side native layer (share, in-app exclusions; Android back is native)
 ```
 
 ## Local commands (Node 24)
@@ -40,7 +40,8 @@ npx cap open android    # needs Android Studio
 - **Android:** production config → `verify-config production` → debug APK (debug keystore). The APK isn't launched in CI.
 - **iOS:**
   - ci config → unsigned Simulator `.app`.
-  - Launch test against `ci-synthetic-server.cjs` (temp SQLite, no keys, fetch stubbed). It asserts that the WebView sent the `ATMwithNoPINApp/` UA and loaded `app-shell.js` but not the visitor tracker.
+  - Launch test against `ci-synthetic-server.cjs` (temp SQLite, no keys, fetch stubbed). The app starts at the CI-only bridge probe (plugin surface, cross-origin iframe, safe areas), then opens the site. It asserts the `ATMwithNoPINApp/` UA, `app-shell.js` loaded and no visitor tracker.
+  - External-navigation test: a non-allowed host must not load inside the app.
   - Offline test: stops the server, relaunches and checks the bundled offline screen. Screenshots are uploaded.
 - **Triggers:** `workflow_dispatch` only (usable once the workflow is on `main`). Phase 1 proof runs [49410205537](https://github.com/adhesikan/ATMnoPIN/actions/runs/49410205537) passed (after a fix found in 49409773449) using a temporary push trigger that has since been removed.
 - **Cost:** the repo is public, so standard GitHub-hosted runners are free.
@@ -48,9 +49,14 @@ npx cap open android    # needs Android Studio
 ## Tests
 
 ```sh
-node scripts/smoke-mobile-readiness.js   # in-app exclusions, static allowlist, reports, blocks, deletion, legal
+node scripts/smoke-mobile-readiness.js    # in-app exclusions, static allowlist, reports, blocks, deletion, legal
+node scripts/smoke-release-readiness.js   # terms gate, AI consent + reports, deletion + photo queue, save race, review accounts
 for t in scripts/smoke-*.js; do node "$t" || echo "FAILED: $t"; done
+# Same suites on a local throwaway Postgres (fresh DB per suite; non-local hosts are refused):
+SMOKE_PG_URL=postgresql://postgres@localhost:5432/postgres sh -c 'for t in scripts/smoke-*.js; do node "$t" || echo "FAILED: $t"; done'
 ```
+
+CI: `.github/workflows/web-tests.yml` runs every suite on SQLite and on a PostgreSQL service container (pull requests to `main`, or manual).
 
 ## Installing the Android debug APK
 
