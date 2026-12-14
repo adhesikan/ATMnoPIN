@@ -26,13 +26,8 @@ on:
         description: "Xcode version on that runner"
         type: string
         default: "27.1"
-  # TEMPORARY (Phase 1 proof runs): workflow_dispatch only works once the file is
-  # on the default branch. Remove this push trigger after the runs.
-  push:
-    branches: [feature/mobile-phase1]
-    paths:
-      - "mobile/**"
-      - ".github/workflows/mobile-native-build.yml"
+  # Manual only. The Phase 1 proof runs used a temporary push trigger on
+  # feature/mobile-phase1 (runs 49409773449, 49410205537); it has been removed.
 
 permissions:
   contents: read

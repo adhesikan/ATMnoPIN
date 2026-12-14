@@ -42,7 +42,7 @@ npx cap open android    # needs Android Studio
   - ci config → unsigned Simulator `.app`.
   - Launch test against `ci-synthetic-server.cjs` (temp SQLite, no keys, fetch stubbed). It asserts that the WebView sent the `ATMwithNoPINApp/` UA and loaded `app-shell.js` but not the visitor tracker.
   - Offline test: stops the server, relaunches and checks the bundled offline screen. Screenshots are uploaded.
-- **Triggers:** `workflow_dispatch` (once on `main`) and a **temporary** push trigger on `feature/mobile-phase1`, removed after the Phase 1 runs.
+- **Triggers:** `workflow_dispatch` only (usable once the workflow is on `main`). Phase 1 proof runs [49410205537](https://github.com/adhesikan/ATMnoPIN/actions/runs/49410205537) passed (after a fix found in 49409773449) using a temporary push trigger that has since been removed.
 - **Cost:** the repo is public, so standard GitHub-hosted runners are free.
 
 ## Tests
