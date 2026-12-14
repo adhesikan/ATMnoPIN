@@ -23,7 +23,9 @@ process.env.SQLITE_DB_FILE = DB_FILE;
 process.env.ADMIN_EMAIL = ADMIN_EMAIL;
 process.env.ADMIN_PASSWORD = ADMIN_PASSWORD;
 process.env.ADMIN_PASSWORD_HASH = '';
-for (const k of ['DATABASE_URL', 'RAILWAY_ENVIRONMENT', 'RAILWAY_PROJECT_ID', 'RAILWAY_SERVICE_ID', 'NODE_ENV', 'OPENAI_API_KEY', 'RESEND_API_KEY']) delete process.env[k];
+const testDb = require('./lib/test-db');
+testDb.configure('security'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
+for (const k of ['RAILWAY_ENVIRONMENT', 'RAILWAY_PROJECT_ID', 'RAILWAY_SERVICE_ID', 'NODE_ENV', 'OPENAI_API_KEY', 'RESEND_API_KEY']) delete process.env[k];
 global.fetch = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => '' });
 
 const ROOT = path.join(__dirname, '..');

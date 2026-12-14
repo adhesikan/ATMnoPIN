@@ -21,7 +21,8 @@ const crypto = require('crypto');
 const DB_FILE = path.join(os.tmpdir(), `auth-flow-smoke-${Date.now()}.sqlite`);
 
 process.env.SQLITE_DB_FILE = DB_FILE;
-delete process.env.DATABASE_URL;
+const testDb = require('./lib/test-db');
+testDb.configure('auth-flow'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 delete process.env.RAILWAY_ENVIRONMENT;
 delete process.env.RAILWAY_PROJECT_ID;
 delete process.env.RAILWAY_SERVICE_ID;
@@ -113,7 +114,7 @@ async function main() {
   await app.initializeDatabase();
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   BASE = `http://127.0.0.1:${app.server.address().port}`;
-  const db = new Database(DB_FILE);
+  const db = testDb.openTestDb(DB_FILE);
   const userByEmail = (e) => db.prepare('SELECT * FROM users WHERE email_normalized = ?').get(e);
   const insertSubmission = (s) => db.prepare('INSERT INTO player_submissions (id, data) VALUES (?, ?)').run(s.id, JSON.stringify(s));
 

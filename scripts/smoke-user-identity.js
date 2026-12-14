@@ -19,7 +19,8 @@ const DB_FILE = path.join(os.tmpdir(), `identity-smoke-${Date.now()}.sqlite`);
 
 // Must be set before server.js is required: forces SQLite mode on a temp file.
 process.env.SQLITE_DB_FILE = DB_FILE;
-delete process.env.DATABASE_URL;
+const testDb = require('./lib/test-db');
+testDb.configure('user-identity'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 delete process.env.RAILWAY_ENVIRONMENT;
 delete process.env.RAILWAY_PROJECT_ID;
 delete process.env.RAILWAY_SERVICE_ID;
@@ -45,7 +46,7 @@ async function main() {
   console.log('\nSchema');
   await id.initializeDatabase();
   await id.initializeDatabase(); // idempotent re-run (existing DB upgrade path)
-  const raw = new Database(DB_FILE);
+  const raw = testDb.openTestDb(DB_FILE);
   const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name);
   for (const t of ['users', 'user_sessions', 'email_verification_codes', 'user_profile_links', 'player_submissions']) {
     check(`table ${t} exists`, tables.includes(t));
@@ -169,7 +170,8 @@ async function main() {
   check('cookie SameSite=Lax', /; SameSite=Lax(;|$)/.test(devCookie));
   check('cookie Path=/', /; Path=\/(;|$)/.test(devCookie));
   check('cookie Max-Age = 30 days', /; Max-Age=2592000(;|$)/.test(devCookie));
-  check('development cookie has no Secure', !/Secure/.test(devCookie));
+  // Postgres mode sets DATABASE_URL, which isProductionEnv() treats as production.
+  check(testDb.isPostgresMode() ? 'cookie has Secure (production mode via DATABASE_URL)' : 'development cookie has no Secure', testDb.isPostgresMode() ? /; Secure/.test(devCookie) : !/Secure/.test(devCookie));
   process.env.NODE_ENV = 'production';
   const prodCookie = id.buildUserSessionCookie(token);
   const prodLogout = id.buildUserSessionLogoutCookie();

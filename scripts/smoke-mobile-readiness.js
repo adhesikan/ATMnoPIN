@@ -29,7 +29,8 @@ process.env.SQLITE_DB_FILE = DB_FILE;
 process.env.ADMIN_EMAIL = ADMIN_EMAIL;
 process.env.ADMIN_PASSWORD = ADMIN_PASSWORD;
 process.env.ADMIN_PASSWORD_HASH = '';
-delete process.env.DATABASE_URL;
+const testDb = require('./lib/test-db');
+testDb.configure('mobile-readiness'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 delete process.env.RAILWAY_ENVIRONMENT;
 delete process.env.RAILWAY_PROJECT_ID;
 delete process.env.RAILWAY_SERVICE_ID;
@@ -88,7 +89,7 @@ async function main() {
   await app.seedCommunityChannels();
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   BASE = `http://127.0.0.1:${app.server.address().port}`;
-  const db = new Database(DB_FILE);
+  const db = testDb.openTestDb(DB_FILE);
   let r;
 
   // ─────────────────────────────────────────────────────────────────────────

@@ -20,6 +20,8 @@ const ROOT = path.join(__dirname, '..');
 const PORT = process.env.SMOKE_PORT ? Number(process.env.SMOKE_PORT) : 3987;
 const BASE = `http://127.0.0.1:${PORT}`;
 const DB_FILE = path.join(os.tmpdir(), `pw-smoke-${Date.now()}.sqlite`);
+const testDb = require('./lib/test-db');
+testDb.configure('wildlife'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 const ADMIN_EMAIL = 'smoke@atmwithnopin.com';
 const ADMIN_PASSWORD = 'smoke-pass-123';
 
@@ -61,7 +63,7 @@ function startServer(extraEnv = {}) {
         ...process.env,
         PORT: String(PORT),
         SQLITE_DB_FILE: DB_FILE,
-        DATABASE_URL: '',
+        DATABASE_URL: process.env.DATABASE_URL || '',
         ADMIN_EMAIL,
         ADMIN_PASSWORD,
         ADMIN_PASSWORD_HASH: '',
@@ -111,7 +113,8 @@ async function main() {
     check('all 10 seed species exist', SEED_SLUGS.every((s) => bySlug[s]), SEED_SLUGS.filter((s) => !bySlug[s]).join(','));
     check('seed species are drafts', SEED_SLUGS.every((s) => bySlug[s] && bySlug[s].status === 'draft'));
     check('seed species have no content/image/publish date', SEED_SLUGS.every((s) => !bySlug[s].content && !bySlug[s].image_url && !bySlug[s].published_at));
-    check('env reports non-production', list.env && list.env.production === false, JSON.stringify(list.env));
+    // Postgres mode sets DATABASE_URL, which isProductionEnv() treats as production.
+    check(`env reports ${testDb.isPostgresMode() ? 'production (DATABASE_URL set)' : 'non-production'}`, list.env && list.env.production === testDb.isPostgresMode(), JSON.stringify(list.env));
 
     const landing1 = await request('GET', '/stories/poker-wildlife');
     check('landing page 200', landing1.status === 200, String(landing1.status));
@@ -152,9 +155,9 @@ async function main() {
     // Publish the Whale — PUBLISHED but NOT featured (must not appear in the homepage grid)
     const whale = bySlug['whale'];
     let pubLocal = await request('PUT', '/api/admin/wildlife/' + whale.id, { cookie, body: {
-      ...whale, status: 'published', featured: false, display_order: 20, image_url: '/uploads/whale-123.png', image_alt: 'A whale',
+      ...whale, status: 'published', featured: false, display_order: 20, image_url: testDb.isPostgresMode() ? 'https://res.cloudinary.com/demo/image/upload/whale.png' : '/uploads/whale-123.png', image_alt: 'A whale',
     } });
-    check('publish with local /uploads image allowed in dev', pubLocal.status === 200, pubLocal.text);
+    check(testDb.isPostgresMode() ? 'publish Whale with HTTPS image (production mode; /uploads guard is covered in Phase C)' : 'publish with local /uploads image allowed in dev', pubLocal.status === 200, pubLocal.text);
 
     // Publish the Howler Monkey — published + featured (second homepage card)
     const howler = bySlug['howler-monkey'];
@@ -268,7 +271,7 @@ async function main() {
     // ── Admin AI-content approval + submitter "appears once approved" messaging ──
     {
       const Database = require('better-sqlite3');
-      const db = new Database(DB_FILE);
+      const db = testDb.openTestDb(DB_FILE);
       const subId = 'smoke-ai-sub-1';
       const token = 'smoke-ai-token-1';
       const chronId = 'smoke-ai-chron-1';
@@ -303,7 +306,7 @@ async function main() {
       // ── AI generation without OPENAI_API_KEY: clean 503, no quota burn ──
       const fullId = 'smoke-ai-full-1';
       const fullTok = 'smoke-ai-full-tok-1';
-      const dbf = new Database(DB_FILE);
+      const dbf = testDb.openTestDb(DB_FILE);
       dbf.prepare('INSERT INTO player_submissions (id, data) VALUES (?, ?)').run(fullId, JSON.stringify({
         id: fullId, edit_token: fullTok, slug: 'smoke-full', name: 'Full Sub', email: 'f@x.com',
         nickname: 'The Nit', city: 'Foxwoods', favorite_casino: 'Foxwoods', favorite_game: '$2/$5 NLH',
@@ -330,7 +333,7 @@ async function main() {
       // smoke-ai-profile.js / smoke-auth-flow.js.
 
       // clean up the injected rows so they can't leak into other phases
-      const db2 = new Database(DB_FILE);
+      const db2 = testDb.openTestDb(DB_FILE);
       db2.prepare('DELETE FROM player_submissions WHERE id IN (?, ?)').run(subId, fullId);
       db2.close();
     }

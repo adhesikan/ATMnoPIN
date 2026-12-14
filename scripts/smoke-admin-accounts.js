@@ -30,7 +30,8 @@ process.env.ADMIN_PASSWORD = ADMIN_PASSWORD;
 process.env.ADMIN_PASSWORD_HASH = '';
 process.env.RESEND_API_KEY = 're_smoke_test_key';
 process.env.AUTH_EMAIL_FROM = 'ATM <login@example.com>';
-delete process.env.DATABASE_URL;
+const testDb = require('./lib/test-db');
+testDb.configure('admin-accounts'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 delete process.env.RAILWAY_ENVIRONMENT;
 delete process.env.RAILWAY_PROJECT_ID;
 delete process.env.RAILWAY_SERVICE_ID;
@@ -101,7 +102,7 @@ async function main() {
   await app.seedCommunityChannels();
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   BASE = `http://127.0.0.1:${app.server.address().port}`;
-  const db = new Database(DB_FILE);
+  const db = testDb.openTestDb(DB_FILE);
   const countRows = () => ({
     users: db.prepare('SELECT COUNT(*) AS n FROM users').get().n,
     sessions: db.prepare('SELECT COUNT(*) AS n FROM user_sessions').get().n,

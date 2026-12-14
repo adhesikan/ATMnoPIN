@@ -1048,9 +1048,28 @@ function cleanCommunityBody(value) {
 // list of slurs rejected before anything is stored. Reports + admin review
 // handle everything else. Matching ignores case, separators and common
 // character swaps so simple obfuscation does not slip through.
+// Whole-word patterns only (\b on both sides) so place names and ordinary words
+// never match: "Nigeria", "Niger", "sniggering", "niggle", "Scunthorpe",
+// "chink in the armor" (ambiguous terms are left to reports + moderation).
+// Leetspeak and separators ("n.i.g.g.e.r", "k-i-k-e") are normalised first.
+// Regression list: COMMUNITY_TERM_FILTER_ALLOWED_SAMPLES / _BLOCKED_SAMPLES.
 const COMMUNITY_BLOCKED_TERM_PATTERNS = [
-  /n+[i1!|]+g+[e3]+r+/, /n+[i1!|]+g+g+[a@4]+/, /f+[a@4]+g+g+[o0]+t+/, /f+[a@4]+g+s?\b/, /k+[i1!|]+k+[e3]+s?\b/,
-  /\bs+p+[i1!|]+c+k?s?\b/, /c+h+[i1!|]+n+k+s?\b/, /t+r+[a@4]+n+n+(y|[i1!|]+[e3])s?\b/, /\br+[e3]+t+[a@4]+r+d+s?\b/, /w+[e3]+t+b+[a@4]+c+k+/,
+  /\bn+[i1!|]+g{2,}(?:[e3]+r+|[a@4]+h?|[a@4]+z+|u+h+)s?\b/,
+  /\bf+[a@4]+g+(?:[o0]+t+)?s?\b/,
+  /\bk+[i1!|]+k+[e3]+s?\b/,
+  /\bs+p+[i1!|]+c+k?s?\b/,
+  /\bt+r+[a@4]+n+n+(?:y|[i1!|]+[e3])s?\b/,
+  /\br+[e3]+t+[a@4]+r+d+(?:s|e+d+)?\b/,
+  /\bw+[e3]+t+b+[a@4]+c+k+s?\b/,
+];
+const COMMUNITY_TERM_FILTER_ALLOWED_SAMPLES = [
+  'Flew in from Nigeria for the WSOP', 'Lagos, Niger State', 'Nigerian Poker Open', 'He kept sniggering at the rail',
+  'a niggle in my wrist', 'found a chink in his armor', 'Scunthorpe United', 'Spicy hand', 'the flag', 'flagged the turn',
+  'snigger', 'spice', 'specific', 'kicked', 'retardant', 'transfer', 'fagioli',
+  'wet back pain', 'shellfish', 'a big fan', 'figure', 'nigh impossible', 'Niger River', 'faggio',
+];
+const COMMUNITY_TERM_FILTER_BLOCKED_SAMPLES = [
+  'n1gger', 'N.I.G.G.E.R', 'niggas', 'you f4ggot', 'fags', 'k-i-k-e', 'spics', 'tranny', 'r3tard', 'retarded', 'wetbacks',
 ];
 function containsBlockedCommunityTerm(text) {
   const norm = String(text || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
@@ -14610,6 +14629,8 @@ module.exports = {
   getUserAvatarState,
   setUserAvatarPreference,
   containsBlockedCommunityTerm,
+  COMMUNITY_TERM_FILTER_ALLOWED_SAMPLES,
+  COMMUNITY_TERM_FILTER_BLOCKED_SAMPLES,
   createContentReport,
   listOpenContentReports,
   resolveContentReports,
