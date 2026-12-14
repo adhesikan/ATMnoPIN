@@ -6,7 +6,7 @@
  * injected bridge (window.Capacitor). There is no bundler, so plugins are
  * called through Capacitor.nativePromise(plugin, method, options). The native
  * side only answers https://atmwithnopin.com (server.allowNavigation) and the
- * bundled launcher, and only the Share and App plugins are installed.
+ * bundled launcher, and Share is the only plugin installed.
  *
  * Presentation only: nothing here grants access to anything. Auth and
  * authorization are the same server-side checks as on the web.
@@ -20,15 +20,7 @@
     // pages restored from cache).
     if (/^\/(chat(\.html)?|admin)(\/|$)/.test(location.pathname)) { location.replace('/'); return; }
 
-    // Android back: go back in the WebView; on the first page, leave the app like
-    // any other Android app (Capacitor's default would do nothing there).
-    // Listeners are cleared on every page load, so this registers once per page.
-    if (C.getPlatform && C.getPlatform() === 'android' && C.addListener) {
-      C.addListener('App', 'backButton', function (ev) {
-        if (ev && ev.canGoBack) history.back();
-        else C.nativePromise('App', 'minimizeApp', {}).catch(function () {});
-      });
-    }
+    // Android back is handled natively (MainActivity); no App plugin is installed.
 
     document.addEventListener('click', function (e) {
       var el = e.target && e.target.closest ? e.target : null;

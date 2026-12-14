@@ -3,8 +3,9 @@
 #
 #   android: production-mode config → verify → debug APK (debug keystore; never launched in CI)
 #   ios:     ci-mode config → unsigned Simulator .app → launch smoke test against a
-#            synthetic local server on the runner (temp SQLite, no keys, fetch stubbed),
-#            then an offline-screen test with that server stopped.
+#            synthetic local server on the runner (temp SQLite, no keys, fetch stubbed):
+#            native-bridge probe (plugin surface, cross-origin iframe, safe areas),
+#            external-navigation test, then an offline-screen test with the server stopped.
 #
 # Never deploys, never signs for release, never publishes, never contacts
 # atmwithnopin.com, Railway, Postgres, Firebase, OpenAI or Resend. Railway does
@@ -187,7 +188,8 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/requests.log"; : > "$log"
-          PORT=3000 REQUEST_LOG="$log" node "$APP_DIR/scripts/ci-synthetic-server.cjs" > "$RUNNER_TEMP/server.log" 2>&1 &
+          report="$RUNNER_TEMP/bridge-report.jsonl"; : > "$report"
+          PORT=3000 REQUEST_LOG="$log" BRIDGE_REPORT="$report" node "$APP_DIR/scripts/ci-synthetic-server.cjs" > "$RUNNER_TEMP/server.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/server.pid"
           for i in $(seq 1 60); do curl -sf -o /dev/null http://localhost:3000/ && break; sleep 1; done
           curl -sf -o /dev/null http://localhost:3000/ || { cat "$RUNNER_TEMP/server.log"; echo "::error::synthetic server did not start"; exit 1; }
@@ -208,9 +210,44 @@ jobs:
           xcrun simctl io "$udid" screenshot "$RUNNER_TEMP/ios-home.png"
 
           echo "--- requests seen by the synthetic server ---"; cat "$log"
+          echo "--- bridge probe report ---"; cat "$report"
+          r=$(head -1 "$report")
+          test -n "$r" || { echo "::error::bridge probe did not report"; exit 1; }
+          fails=0
+          need() { if [ "$(echo "$r" | jq -r "$1")" != "true" ]; then echo "::error::bridge probe: $2 ($1)"; fails=1; fi; }
+          need '.native == true and .platform == "ios"' "page is not running natively"
+          need '.app_plugin_available == false' "App plugin must not be reachable"
+          need '(.app_call | startswith("rejected"))' "App plugin call must be rejected"
+          need '(.fs_call | startswith("rejected"))' "uninstalled plugin call must be rejected"
+          need '.share_plugin_available == true and .share_can_share == true' "Share plugin must work in the main frame"
+          need '(.bridge_callbacks | index("probe-main")) != null' "positive control: raw bridge call from the main frame got no answer"
+          need '(.bridge_callbacks | index("probe-iframe")) == null' "cross-origin iframe reached the native bridge"
+          need '.safe_top > 0' "safe-area top inset is 0 (viewport-fit/insets not applied)"
+          if [ "$(echo "$r" | jq -r '.iframe.frame')" != "loaded" ]; then echo "::warning::foreign iframe did not load; iframe isolation not exercised"; fi
+          test "$fails" = 0
           grep -qx 'GET / app=1' "$log" || { echo "::error::WebView did not load the site with the ATMwithNoPINApp UA marker"; exit 1; }
           grep -qx 'GET /app-shell.js app=1' "$log" || { echo "::error::app-shell.js not loaded in-app"; exit 1; }
           if grep -q '^GET /visitor-tracker.js' "$log"; then echo "::error::visitor tracker loaded in-app"; exit 1; fi
+
+      - name: External navigation opens outside the app
+        if: ${{ github.event_name == 'push' || inputs.ios_launch_smoke }}
+        run: |
+          set -euo pipefail
+          kill "$(cat "$RUNNER_TEMP/server.pid")" || true
+          sleep 2
+          log="$RUNNER_TEMP/requests-external.log"; : > "$log"
+          report="$RUNNER_TEMP/bridge-report-external.jsonl"; : > "$report"
+          CI_EXTERNAL_TEST=1 PORT=3000 REQUEST_LOG="$log" BRIDGE_REPORT="$report" node "$APP_DIR/scripts/ci-synthetic-server.cjs" > "$RUNNER_TEMP/server-external.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/server.pid"
+          for i in $(seq 1 60); do curl -sf -o /dev/null http://localhost:3000/ && break; sleep 1; done
+          xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" || true
+          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
+          sleep 35
+          xcrun simctl io "$SIM_UDID" screenshot "$RUNNER_TEMP/ios-external.png" || true
+          echo "--- requests ---"; cat "$log"; echo "--- reports ---"; cat "$report"
+          if grep -q '^FOREIGN GET /external-probe app=1' "$log"; then echo "::error::non-allowed host loaded inside the app WebView"; exit 1; fi
+          grep -q '"phase":"external","still_in_app_page":true' "$report" || { echo "::error::app page did not stay put after external navigation"; exit 1; }
+          if grep -q '^FOREIGN GET /external-probe app=0' "$log"; then echo "external link opened in the system browser"; else echo "::warning::system browser request not observed"; fi
 
       - name: Offline screen test (server stopped)
         if: ${{ github.event_name == 'push' || inputs.ios_launch_smoke }}
@@ -241,6 +278,9 @@ jobs:
           path: |
             ${{ runner.temp }}/ios-home.png
             ${{ runner.temp }}/ios-offline.png
+            ${{ runner.temp }}/ios-external.png
+            ${{ runner.temp }}/bridge-report*.jsonl
+            ${{ runner.temp }}/requests-external.log
             ${{ runner.temp }}/ios-launch.log
             ${{ runner.temp }}/requests.log
             ${{ runner.temp }}/server.log

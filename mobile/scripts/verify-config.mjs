@@ -16,7 +16,7 @@ if (!["all", "android", "ios"].includes(platformArg)) {
 }
 const EXPECT = {
   production: { start: "https://atmwithnopin.com/", hosts: ["atmwithnopin.com", "www.atmwithnopin.com"] },
-  ci: { start: "http://localhost:3000/", hosts: ["localhost"] },
+  ci: { start: "http://localhost:3000/__ci/bridge", hosts: ["localhost"] },
 }[mode];
 if (!EXPECT) {
   console.error(`Unknown mode "${mode}"`);
@@ -63,11 +63,40 @@ for (const [platform, rel] of synced.filter(([p]) => platformArg === "all" || p 
   check(c.android?.allowMixedContent === false, `${platform}: mixed content disabled`);
   check(c.plugins?.CapacitorHttp?.enabled === false, `${platform}: CapacitorHttp disabled`);
   check(c.plugins?.CapacitorCookies?.enabled === false, `${platform}: CapacitorCookies disabled`);
+  if (platform === "ios") {
+    check(JSON.stringify(c.packageClassList) === JSON.stringify(["SharePlugin"]), "ios: only SharePlugin is registered");
+  }
   if (existsSync(path.join(root, path.dirname(rel), "public/start-config.js"))) {
     const copied = read(path.join(path.dirname(rel), "public/start-config.js"));
     check(copied === startCfg, `${platform}: copied web assets match www/`);
   }
 }
+
+// Native plugin surface: Share only (remote pages can reach installed plugins).
+const pkg = JSON.parse(read("package.json"));
+const lock = JSON.parse(read("package-lock.json"));
+const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
+for (const [name, version] of Object.entries(allDeps)) {
+  check(/^\d+\.\d+\.\d+$/.test(version), `package.json pins ${name} exactly (${version})`);
+  const locked = lock.packages?.[`node_modules/${name}`]?.version;
+  check(locked === version, `package-lock ${name} is ${version}`);
+}
+const capPlugins = Object.keys(pkg.dependencies).filter((n) => n.startsWith("@capacitor/") && !["@capacitor/core", "@capacitor/android", "@capacitor/ios"].includes(n));
+check(JSON.stringify(capPlugins) === JSON.stringify(["@capacitor/share"]), `only @capacitor/share is installed as a plugin (${capPlugins.join(", ")})`);
+const androidPlugins = path.join(root, "android/app/src/main/assets/capacitor.plugins.json");
+if (platformArg !== "ios" && existsSync(androidPlugins)) {
+  const list = JSON.parse(readFileSync(androidPlugins, "utf8")).map((p) => p.classpath);
+  check(JSON.stringify(list) === JSON.stringify(["com.capacitorjs.plugins.share.SharePlugin"]), "android: only SharePlugin is registered");
+}
+check(!/capacitor-app/.test(read("android/capacitor.settings.gradle") + read("android/app/capacitor.build.gradle")), "android: no @capacitor/app module");
+check(!/CapacitorApp/.test(read("ios/App/CapApp-SPM/Package.swift")), "ios: no CapacitorApp package");
+check(/OnBackPressedCallback/.test(read("android/app/src/main/java/com/atmwithnopin/app/MainActivity.java")), "android: back handled natively in MainActivity");
+check(!/['"]App['"]/.test(readFileSync(path.join(root, "..", "app-shell.js"), "utf8")), "app-shell.js calls no App plugin");
+
+// iPhone-only initial iOS release
+const pbx = read("ios/App/App.xcodeproj/project.pbxproj");
+const families = [...pbx.matchAll(/TARGETED_DEVICE_FAMILY = ([^;]+);/g)].map((x) => x[1].replace(/"/g, ""));
+check(families.length > 0 && families.every((f) => f === "1"), `ios: TARGETED_DEVICE_FAMILY = 1 (iPhone only) [${families.join(", ")}]`);
 
 // Android manifest hardening
 const manifest = read("android/app/src/main/AndroidManifest.xml");
@@ -87,6 +116,7 @@ if (mode === "production") {
 check(existsSync(path.join(root, "ios/App/App/PrivacyInfo.xcprivacy")), "ios: PrivacyInfo.xcprivacy present");
 check(/PrivacyInfo\.xcprivacy in Resources/.test(read("ios/App/App.xcodeproj/project.pbxproj")), "ios: privacy manifest bundled");
 check(/NSCameraUsageDescription/.test(plist), "ios: camera usage description present");
+check(!/~ipad/.test(plist), "ios: no iPad-specific keys");
 
 if (failures.length) {
   console.error(`\n${failures.length} check(s) failed (${mode}).`);

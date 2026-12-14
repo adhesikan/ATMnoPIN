@@ -10,6 +10,14 @@
  * REQUEST_LOG (optional): appends "METHOD path app=1|0" per request, where
  * app=1 means the User-Agent carries the ATMwithNoPINApp/ marker. CI uses it to
  * prove the WebView loaded the site with the marker and skipped web-only scripts.
+ *
+ * Native-bridge probe (CI only, never part of server.js): the CI build starts
+ * at /__ci/bridge. That page checks which native plugins remote pages can
+ * reach, whether a cross-origin iframe can call the bridge, the safe-area
+ * insets, and (when CI_EXTERNAL_TEST=1) that a non-allowed host opens outside
+ * the app. It POSTs its results to /__ci/report (written to BRIDGE_REPORT),
+ * then opens /. A second server on FOREIGN_PORT (default 3001, bound to
+ * 127.0.0.1, which is not in allowNavigation) plays the foreign origin.
  */
 const fs = require('fs');
 const os = require('os');
@@ -35,6 +43,123 @@ if (logFile) {
     fs.appendFileSync(logFile, `${req.method} ${p} app=${ua.includes(app.NATIVE_APP_UA_MARKER) ? 1 : 0}\n`);
   });
 }
+
+const FOREIGN_PORT = Number(process.env.FOREIGN_PORT || 3001);
+const reportFile = process.env.BRIDGE_REPORT;
+const log = (line) => { if (logFile) fs.appendFileSync(logFile, line + '\n'); };
+
+const BRIDGE_PAGE = `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CI bridge probe</title>
+<style>body{background:#0a0a0a;color:#f0ece0;font:14px monospace;margin:0}
+#probe{position:fixed;top:0;left:0;width:1px;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+iframe{width:10px;height:10px;border:0}</style></head>
+<body><div id="probe"></div><p style="padding:80px 16px">CI bridge probe…</p>
+<iframe id="foreign" title="foreign"></iframe>
+<script>
+(function () {
+  var R = { href: location.href };
+  var C = window.Capacitor;
+  var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+  function err(e) { return String((e && (e.code || e.message)) || e); }
+  function raw(callbackId) {
+    var msg = { type: 'message', callbackId: callbackId, pluginId: 'Share', methodName: 'canShare', options: {} };
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bridge) window.webkit.messageHandlers.bridge.postMessage(msg);
+    else if (window.androidBridge) window.androidBridge.postMessage(JSON.stringify(msg));
+    else throw new Error('no bridge transport');
+  }
+  function post(path, body) {
+    return fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(function () {});
+  }
+  (async function () {
+    R.native = !!(C && C.isNativePlatform && C.isNativePlatform());
+    R.platform = C && C.getPlatform ? C.getPlatform() : null;
+    if (C) {
+      R.app_plugin_available = !!C.isPluginAvailable('App');
+      R.share_plugin_available = !!C.isPluginAvailable('Share');
+      try { var v = await C.nativePromise('Share', 'canShare', {}); R.share_can_share = !!(v && v.value); } catch (e) { R.share_can_share_error = err(e); }
+      try { await C.nativePromise('App', 'getInfo', {}); R.app_call = 'resolved'; } catch (e) { R.app_call = 'rejected:' + err(e); }
+      try { await C.nativePromise('Filesystem', 'readdir', { path: '/' }); R.fs_call = 'resolved'; } catch (e) { R.fs_call = 'rejected:' + err(e); }
+      var seen = [];
+      var orig = C.fromNative;
+      C.fromNative = function (res) {
+        if (res && /^probe-/.test(String(res.callbackId))) { seen.push(res.callbackId); return; }
+        return orig.apply(this, arguments);
+      };
+      try { raw('probe-main'); } catch (e) { R.main_raw_error = err(e); }
+      var frameMsg = null;
+      window.addEventListener('message', function (ev) { if (ev.data && ev.data.frame) frameMsg = ev.data; });
+      document.getElementById('foreign').src = 'http://127.0.0.1:${FOREIGN_PORT}/frame';
+      for (var i = 0; i < 40 && !frameMsg; i++) await sleep(250);
+      await sleep(3000);
+      R.iframe = frameMsg || { frame: 'did-not-load' };
+      R.bridge_callbacks = seen;
+    }
+    var st = getComputedStyle(document.getElementById('probe'));
+    R.safe_top = parseFloat(st.paddingTop) || 0;
+    R.safe_bottom = parseFloat(st.paddingBottom) || 0;
+    await post('/__ci/report', R);
+    var mode = {};
+    try { mode = await (await fetch('/__ci/mode')).json(); } catch (_) {}
+    if (mode.external) {
+      location.href = 'http://127.0.0.1:${FOREIGN_PORT}/external-probe';
+      await sleep(6000);
+      await post('/__ci/report', { phase: 'external', still_in_app_page: location.pathname === '/__ci/bridge' });
+    }
+    location.replace('/');
+  })();
+})();
+</script></body></html>`;
+
+const FRAME_PAGE = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><script>
+(function () {
+  var out = { frame: 'loaded', has_capacitor: !!window.Capacitor, has_webkit_bridge: !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bridge), has_android_bridge: !!window.androidBridge };
+  try {
+    var msg = { type: 'message', callbackId: 'probe-iframe', pluginId: 'Share', methodName: 'canShare', options: {} };
+    if (out.has_webkit_bridge) { window.webkit.messageHandlers.bridge.postMessage(msg); out.posted = true; }
+    else if (out.has_android_bridge) { window.androidBridge.postMessage(JSON.stringify(msg)); out.posted = true; }
+    else out.posted = false;
+  } catch (e) { out.post_error = String(e && e.message || e); }
+  parent.postMessage(out, '*');
+})();
+</script></body></html>`;
+
+// CI-only routes run before server.js's own handler.
+const siteHandlers = app.server.listeners('request');
+app.server.removeAllListeners('request');
+app.server.on('request', (req, res) => {
+  const p = String(req.url || '').split('?')[0];
+  if (p === '/__ci/bridge') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(BRIDGE_PAGE);
+    return;
+  }
+  if (p === '/__ci/mode') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ external: process.env.CI_EXTERNAL_TEST === '1' }));
+    return;
+  }
+  if (p === '/__ci/report' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (c) => { body += c; if (body.length > 65536) req.destroy(); });
+    req.on('end', () => {
+      if (reportFile) fs.appendFileSync(reportFile, body.replace(/\n/g, ' ') + '\n');
+      res.writeHead(204); res.end();
+    });
+    return;
+  }
+  for (const h of siteHandlers) h.call(app.server, req, res);
+});
+
+const http = require('http');
+http.createServer((req, res) => {
+  const ua = String(req.headers['user-agent'] || '');
+  const p = String(req.url || '').split('?')[0];
+  log(`FOREIGN ${req.method} ${p} app=${ua.includes(app.NATIVE_APP_UA_MARKER) ? 1 : 0}`);
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(p === '/frame' ? FRAME_PAGE : '<!DOCTYPE html><title>External</title><p>External site (CI probe).</p>');
+}).listen(FOREIGN_PORT, '127.0.0.1');
 
 (async () => {
   await app.start();

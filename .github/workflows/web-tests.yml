@@ -1,0 +1,75 @@
+# ATM with No PIN: website regression suites (scripts/smoke-*.js).
+#
+#   sqlite:   every suite against throwaway SQLite files (local-dev mode).
+#   postgres: every suite against an isolated PostgreSQL service container on
+#             the runner. scripts/lib/test-db.js creates a fresh database per
+#             suite and refuses any non-local host, so this can never reach
+#             Railway or any other real database.
+#
+# Synthetic data only. Global fetch is stubbed in every suite (no OpenAI,
+# Resend, Cloudinary, geo lookups). Never deploys; Railway ignores .github/.
+name: Web tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suites:
+    name: Smoke suites (${{ matrix.db }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [sqlite, postgres]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only-not-a-secret
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install site dependencies
+        run: npm ci
+
+      - name: Run every smoke suite
+        env:
+          SMOKE_PG_URL: ${{ matrix.db == 'postgres' && 'postgresql://postgres:ci-only-not-a-secret@localhost:5432/postgres' || '' }}
+        run: |
+          set -uo pipefail
+          for k in $(env | grep -oE '^(DATABASE_URL|RAILWAY_[A-Z_]*|OPENAI_[A-Z_]*|RESEND_[A-Z_]*|CLOUDINARY_[A-Z_]*)='); do unset "${k%=}"; done
+          if [ -z "$SMOKE_PG_URL" ]; then unset SMOKE_PG_URL; fi
+          command -v psql >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client; }
+          status=0
+          for f in scripts/smoke-*.js; do
+            echo "::group::$f"
+            if node "$f" > out.txt 2>&1; then tail -1 out.txt; else status=1; grep -E '✗|FAIL|Error|crashed' out.txt | head -40; tail -5 out.txt; echo "::error::$f failed"; fi
+            echo "::endgroup::"
+            echo "$f: $(grep -E 'passed|failed' out.txt | tail -1)" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit $status
