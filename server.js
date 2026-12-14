@@ -1853,6 +1853,161 @@ async function resolveContentReports(targetType, targetId, action) {
   return { target_type: targetType, target_id: id, action, reports_closed: closed };
 }
 
+// ── Uploaded-media deletion queue (account deletion) ─────────────────────────
+// Durable + retryable: rows live in media_deletion_queue until the file is gone.
+// local /uploads files are unlinked; Cloudinary assets are destroyed with the
+// signed Admin API (needs CLOUDINARY_API_KEY + CLOUDINARY_API_SECRET; without
+// them rows wait as 'pending' and the admin can remove them in Cloudinary and
+// mark them done). A URL still referenced by other content is never deleted.
+const LOCAL_UPLOAD_URL_RE = /^\/uploads\/([\w.-]+)$/;
+const CLOUDINARY_URL_RE = /^https:\/\/res\.cloudinary\.com\/([a-z0-9_-]+)\/image\/upload\/(.+)$/i;
+const MEDIA_DELETION_MAX_ATTEMPTS = 8;
+
+function mediaStorageFor(url) {
+  if (LOCAL_UPLOAD_URL_RE.test(url)) return 'local';
+  if (CLOUDINARY_URL_RE.test(url)) return 'cloudinary';
+  return null;
+}
+
+// Every uploaded-image URL anywhere inside a profile record.
+function collectUploadedMediaUrls(value, out = new Set(), depth = 0) {
+  if (depth > 8 || value == null) return out;
+  if (typeof value === 'string') { const v = value.trim(); if (mediaStorageFor(v)) out.add(v); return out; }
+  if (Array.isArray(value)) { for (const v of value) collectUploadedMediaUrls(v, out, depth + 1); return out; }
+  if (typeof value === 'object') { for (const v of Object.values(value)) collectUploadedMediaUrls(v, out, depth + 1); }
+  return out;
+}
+
+// public_id from a delivery URL: drop transformation segments and the version.
+function cloudinaryPublicIdFromUrl(url) {
+  const m = String(url).match(CLOUDINARY_URL_RE);
+  if (!m) return null;
+  const parts = m[2].split('?')[0].split('/');
+  while (parts.length > 1 && (/^v\d+$/.test(parts[0]) || /[,]|^[a-z]{1,3}_[^/]+$/.test(parts[0]))) {
+    const isVersion = /^v\d+$/.test(parts[0]);
+    parts.shift();
+    if (isVersion) break;
+  }
+  const last = parts.pop().replace(/\.[a-z0-9]{2,5}$/i, '');
+  return decodeURIComponent([...parts, last].join('/')) || null;
+}
+
+async function isMediaStillReferenced(url) {
+  for (const table of ['player_submissions', 'blog_posts', 'chronicles', 'wildlife_species', 'rail_posts']) {
+    const row = await identityGet(
+      `SELECT 1 AS hit FROM ${table} WHERE strpos(data::text, $1) > 0 LIMIT 1`,
+      `SELECT 1 AS hit FROM ${table} WHERE instr(data, ?) > 0 LIMIT 1`,
+      [url]
+    );
+    if (row) return true;
+  }
+  return false;
+}
+
+async function deleteStoredMedia(url) {
+  const storage = mediaStorageFor(url);
+  if (storage === 'local') {
+    const name = url.match(LOCAL_UPLOAD_URL_RE)[1];
+    try { await fs.promises.unlink(path.join(UPLOAD_DIR, name)); return 'deleted'; } catch (err) {
+      if (err && err.code === 'ENOENT') return 'already_gone';
+      throw err;
+    }
+  }
+  if (storage === 'cloudinary') {
+    const cloud = String(url.match(CLOUDINARY_URL_RE)[1]);
+    const ours = process.env.CLOUDINARY_CLOUD_NAME || '';
+    if (!ours || cloud.toLowerCase() !== ours.toLowerCase()) return 'skipped_foreign';
+    const key = process.env.CLOUDINARY_API_KEY || '';
+    const secret = process.env.CLOUDINARY_API_SECRET || '';
+    if (!key || !secret) throw identityError('CLOUDINARY_NOT_CONFIGURED', 'Set CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET to delete Cloudinary images automatically, or remove it in Cloudinary and mark it done.');
+    const publicId = cloudinaryPublicIdFromUrl(url);
+    if (!publicId) throw identityError('CLOUDINARY_BAD_URL', 'Could not read the Cloudinary public_id.');
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = crypto.createHash('sha1').update(`invalidate=true&public_id=${publicId}&timestamp=${timestamp}${secret}`).digest('hex');
+    const form = new URLSearchParams({ public_id: publicId, timestamp, api_key: key, invalidate: 'true', signature });
+    const r = await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(ours)}/image/destroy`, {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form.toString(), signal: AbortSignal.timeout(15000),
+    });
+    let data = {};
+    try { data = await r.json(); } catch {}
+    if (r.ok && (data.result === 'ok' || data.result === 'not found')) return data.result === 'ok' ? 'deleted' : 'already_gone';
+    throw identityError('CLOUDINARY_DESTROY_FAILED', `Cloudinary destroy failed (HTTP ${r.status}${data.result ? ', ' + data.result : ''}).`);
+  }
+  return 'skipped_unknown';
+}
+
+function mediaQueueInsertArgs(url, reason, nowIso) {
+  const sql = 'INSERT INTO media_deletion_queue (id, url, storage, reason, status, attempts, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?) ON CONFLICT (url) DO NOTHING';
+  return [...communitySql(sql, sql), [crypto.randomUUID(), url, mediaStorageFor(url), reason, 'pending', nowIso, nowIso, nowIso]];
+}
+
+let mediaQueueRunning = false;
+async function processMediaDeletionQueue({ limit = 25, now = Date.now() } = {}) {
+  if (mediaQueueRunning) return { skipped: true };
+  mediaQueueRunning = true;
+  const summary = { processed: 0, done: 0, pending: 0, failed: 0, in_use: 0 };
+  try {
+    const due = await identityAll(...communitySql(
+      "SELECT id, url, attempts FROM media_deletion_queue WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?",
+      "SELECT id, url, attempts FROM media_deletion_queue WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?"
+    ), [new Date(now).toISOString(), Math.min(Math.max(limit, 1), 100)]);
+    for (const row of due) {
+      summary.processed++;
+      const nowIso = new Date().toISOString();
+      const update = (status, attempts, nextAt, lastError) => identityRun(...communitySql(
+        'UPDATE media_deletion_queue SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?',
+        'UPDATE media_deletion_queue SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?'
+      ), [status, attempts, nextAt, lastError, nowIso, row.id]);
+      try {
+        if (await isMediaStillReferenced(row.url)) { await update('in_use', row.attempts, nowIso, 'Still used by other content; not deleted.'); summary.in_use++; continue; }
+        const result = await deleteStoredMedia(row.url);
+        await update('done', row.attempts + 1, nowIso, result === 'deleted' ? null : result);
+        summary.done++;
+      } catch (err) {
+        const attempts = row.attempts + 1;
+        const notConfigured = err && err.code === 'CLOUDINARY_NOT_CONFIGURED';
+        const delayMs = notConfigured ? 6 * 3600 * 1000 : Math.min(5 * 60 * 1000 * 2 ** (attempts - 1), 24 * 3600 * 1000);
+        const giveUp = !notConfigured && attempts >= MEDIA_DELETION_MAX_ATTEMPTS;
+        await update(giveUp ? 'failed' : 'pending', notConfigured ? row.attempts : attempts, new Date(Date.now() + delayMs).toISOString(), String((err && err.message) || 'error').slice(0, 300));
+        if (giveUp) summary.failed++; else summary.pending++;
+      }
+    }
+  } finally {
+    mediaQueueRunning = false;
+  }
+  return summary;
+}
+
+async function listMediaDeletionQueue(limit = 100) {
+  const n = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 500);
+  const items = await identityAll(...communitySql(
+    "SELECT id, url, storage, reason, status, attempts, last_error, next_attempt_at, created_at, updated_at FROM media_deletion_queue WHERE status <> 'done' ORDER BY created_at DESC LIMIT ?",
+    "SELECT id, url, storage, reason, status, attempts, last_error, next_attempt_at, created_at, updated_at FROM media_deletion_queue WHERE status <> 'done' ORDER BY created_at DESC LIMIT ?"
+  ), [n]);
+  const counts = await identityAll(...communitySql(
+    'SELECT status, COUNT(*) AS n FROM media_deletion_queue GROUP BY status',
+    'SELECT status, COUNT(*) AS n FROM media_deletion_queue GROUP BY status'
+  ), []);
+  return { items, counts: Object.fromEntries(counts.map((c) => [c.status, Number(c.n) || 0])) };
+}
+
+async function updateMediaDeletionItem(id, action) {
+  const nowIso = new Date().toISOString();
+  if (action === 'retry') {
+    return identityRun(...communitySql(
+      "UPDATE media_deletion_queue SET status = 'pending', next_attempt_at = ?, updated_at = ? WHERE id = ? AND status <> 'done'",
+      "UPDATE media_deletion_queue SET status = 'pending', next_attempt_at = ?, updated_at = ? WHERE id = ? AND status <> 'done'"
+    ), [nowIso, nowIso, String(id)]);
+  }
+  if (action === 'mark_removed') {
+    return identityRun(...communitySql(
+      "UPDATE media_deletion_queue SET status = 'done', last_error = 'removed manually by admin', updated_at = ? WHERE id = ?",
+      "UPDATE media_deletion_queue SET status = 'done', last_error = 'removed manually by admin', updated_at = ? WHERE id = ?"
+    ), [nowIso, String(id)]);
+  }
+  throw identityError('MEDIA_INVALID_ACTION', 'Invalid action.');
+}
+
 // Runs fn(run) in one DB transaction; run(pgSql, sqliteSql, params) → rows changed.
 async function identityTransaction(fn) {
   if (pgPool) {
@@ -1892,28 +2047,69 @@ async function identityTransaction(fn) {
 // compliance), anonymous Rail posts (not tied to accounts), images already
 // uploaded to Cloudinary (unsigned uploads cannot be deleted by the server),
 // and routine database backups.
+// Profiles removed with an account: the linked one, plus older profiles
+// submitted with the same (verified) email that no other account owns.
+async function profilesOwnedForDeletion(user) {
+  const ids = new Set();
+  const link = await getUserProfileLink(user.id);
+  if (link) ids.add(String(link.player_submission_id));
+  if (user.email_verified_at && user.email_normalized) {
+    for (const p of await findPlayerSubmissionsByNormalizedEmail(user.email_normalized)) {
+      const owner = await getProfileOwnerLink(p.id);
+      if (!owner || String(owner.user_id) === String(user.id)) ids.add(String(p.id));
+    }
+  }
+  return [...ids];
+}
+
 async function deleteUserAccount(userId) {
   const uid = String(userId || '');
   if (!COMMUNITY_ID_RE.test(uid)) throw identityError('USER_NOT_FOUND', 'Account not found');
-  const link = await getUserProfileLink(uid);
+  const user = await getUserById(uid);
+  if (!user) throw identityError('USER_NOT_FOUND', 'Account not found');
   const q = (sql) => communitySql(sql, sql);
-  return identityTransaction(async (run) => {
-    const counts = {};
-    counts.likes_on_posts = await run(...q('DELETE FROM community_likes WHERE post_id IN (SELECT id FROM community_posts WHERE user_id = ?)'), [uid]);
-    counts.likes = await run(...q('DELETE FROM community_likes WHERE user_id = ?'), [uid]);
-    counts.replies = await run(...q('DELETE FROM community_replies WHERE user_id = ?'), [uid]);
-    counts.posts = await run(...q('DELETE FROM community_posts WHERE user_id = ?'), [uid]);
-    counts.blocks = await run(...q('DELETE FROM user_blocks WHERE blocker_user_id = ? OR blocked_user_id = ?'), [uid, uid]);
-    counts.reports_filed = await run(...q('DELETE FROM content_reports WHERE reporter_user_id = ?'), [uid]);
-    await run(...q("UPDATE content_reports SET status = 'resolved', resolution = 'account_deleted', resolved_at = ? WHERE target_user_id = ? AND status = 'open'"), [new Date().toISOString(), uid]);
-    counts.sessions = await run(...q('DELETE FROM user_sessions WHERE user_id = ?'), [uid]);
-    await run(...q('DELETE FROM email_verification_codes WHERE user_id = ?'), [uid]);
-    await run(...q('DELETE FROM user_profile_links WHERE user_id = ?'), [uid]);
-    counts.profile = link ? await run('DELETE FROM player_submissions WHERE id = $1', 'DELETE FROM player_submissions WHERE id = ?', [String(link.player_submission_id)]) : 0;
-    const users = await run(...q('DELETE FROM users WHERE id = ?'), [uid]);
-    if (!users) throw identityError('USER_NOT_FOUND', 'Account not found');
-    return counts;
+  const counts = await withSubmissionsWriteLock(async () => {
+    const profileIds = await profilesOwnedForDeletion(user);
+    const media = new Set();
+    for (const id of profileIds) {
+      const row = await identityGet('SELECT data FROM player_submissions WHERE id = $1', 'SELECT data FROM player_submissions WHERE id = ?', [id]);
+      if (!row) continue;
+      let data = row.data;
+      if (typeof data === 'string') { try { data = JSON.parse(data); } catch { data = {}; } }
+      collectUploadedMediaUrls(data, media);
+    }
+    return identityTransaction(async (run) => {
+      const c = {};
+      const nowIso = new Date().toISOString();
+      c.likes_on_posts = await run(...q('DELETE FROM community_likes WHERE post_id IN (SELECT id FROM community_posts WHERE user_id = ?)'), [uid]);
+      c.likes = await run(...q('DELETE FROM community_likes WHERE user_id = ?'), [uid]);
+      c.replies = await run(...q('DELETE FROM community_replies WHERE user_id = ?'), [uid]);
+      c.posts = await run(...q('DELETE FROM community_posts WHERE user_id = ?'), [uid]);
+      c.blocks = await run(...q('DELETE FROM user_blocks WHERE blocker_user_id = ? OR blocked_user_id = ?'), [uid, uid]);
+      c.reports_filed = await run(...q('DELETE FROM content_reports WHERE reporter_user_id = ?'), [uid]);
+      await run(...q("UPDATE content_reports SET status = 'resolved', resolution = 'account_deleted', resolved_at = ? WHERE target_user_id = ? AND status = 'open'"), [nowIso, uid]);
+      c.sessions = await run(...q('DELETE FROM user_sessions WHERE user_id = ?'), [uid]);
+      await run(...q('DELETE FROM email_verification_codes WHERE user_id = ?'), [uid]);
+      await run(...q('DELETE FROM user_profile_links WHERE user_id = ?'), [uid]);
+      await run(...q('DELETE FROM user_terms_acceptance WHERE user_id = ?'), [uid]);
+      await run(...q('DELETE FROM review_passes WHERE user_id = ?'), [uid]);
+      await run(...q('DELETE FROM review_accounts WHERE user_id = ?'), [uid]);
+      c.profiles = 0;
+      for (const id of profileIds) {
+        await run(...q('INSERT INTO player_submission_tombstones (id, deleted_at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING'), [id, nowIso]);
+        c.profiles += await run(...q('DELETE FROM player_submissions WHERE id = ?'), [id]);
+        await run(...q("UPDATE content_reports SET status = 'resolved', resolution = 'account_deleted', resolved_at = ? WHERE target_type = 'player_profile' AND target_id = ? AND status = 'open'"), [nowIso, id]);
+      }
+      c.profile = c.profiles; // backward-compatible key
+      c.media_queued = 0;
+      for (const url of media) c.media_queued += await run(...mediaQueueInsertArgs(url, 'account_deleted', nowIso));
+      const users = await run(...q('DELETE FROM users WHERE id = ?'), [uid]);
+      if (!users) throw identityError('USER_NOT_FOUND', 'Account not found');
+      return c;
+    });
   });
+  if (counts.media_queued) processMediaDeletionQueue().catch((err) => console.error('[media] queue run failed:', err && err.code ? err.code : 'error'));
+  return counts;
 }
 
 const SEED_POSTS = [
@@ -5126,27 +5322,63 @@ function playerProfileSlug(name, nickname) {
   return `${base}-${suffix}`;
 }
 
+// Each loaded submission carries (under a Symbol, so it is never serialised,
+// but survives { ...spread } copies) the set of ids that existed when it was
+// loaded. saveSubmissions() then removes only rows the caller saw and dropped,
+// so a profile inserted meanwhile (insertPlayerSubmissionRow) is never lost,
+// and tombstoned (account-deleted) ids are never written back.
+const SUBMISSION_SNAPSHOT = Symbol('submissionSnapshot');
+function tagSubmissionSnapshot(list) {
+  const ids = new Set(list.map((s) => s && s.id).filter(Boolean));
+  for (const s of list) if (s && typeof s === 'object') s[SUBMISSION_SNAPSHOT] = ids;
+  return list;
+}
+
+// Serialises writes to player_submissions inside this (single) Node process:
+// whole-table saves, single-row inserts and account deletions never interleave.
+let submissionsWriteChain = Promise.resolve();
+function withSubmissionsWriteLock(fn) {
+  const run = submissionsWriteChain.then(fn, fn);
+  submissionsWriteChain = run.catch(() => {});
+  return run;
+}
+
 async function loadSubmissions() {
   if (pgPool) {
     const { rows } = await pgPool.query('SELECT id, data FROM player_submissions ORDER BY created_at DESC');
     console.log('[loadSubmissions] pg rows:', rows.length, rows[0] ? 'first id=' + rows[0].id : '(empty)');
-    return rows.map((row) => (typeof row.data === 'string' ? JSON.parse(row.data) : row.data));
+    return tagSubmissionSnapshot(rows.map((row) => (typeof row.data === 'string' ? JSON.parse(row.data) : row.data)));
   }
   if (sqliteDb) {
     const rows = sqliteDb.prepare('SELECT id, data FROM player_submissions ORDER BY created_at DESC').all();
-    return rows.map((row) => JSON.parse(row.data));
+    return tagSubmissionSnapshot(rows.map((row) => JSON.parse(row.data)));
   }
   return [];
 }
 
 async function saveSubmissions(submissions) {
+  return withSubmissionsWriteLock(() => saveSubmissionsUnlocked(submissions));
+}
+
+async function saveSubmissionsUnlocked(submissions) {
+  const known = new Set();
+  let tagged = false;
+  for (const s of submissions) {
+    const snap = s && s[SUBMISSION_SNAPSHOT];
+    if (snap) { tagged = true; for (const id of snap) known.add(id); }
+  }
+  const provided = new Set(submissions.map((s) => s.id));
+  const removed = tagged ? [...known].filter((id) => !provided.has(id)) : null; // null = legacy full replace
   if (pgPool) {
     console.log('[saveSubmissions] pg: saving', submissions.length, 'records...');
     const client = await pgPool.connect();
     try {
       await client.query('BEGIN');
-      await client.query('DELETE FROM player_submissions');
+      const tomb = new Set((await client.query('SELECT id FROM player_submission_tombstones')).rows.map((r) => r.id));
+      if (removed === null) await client.query('DELETE FROM player_submissions');
+      else if (removed.length) await client.query('DELETE FROM player_submissions WHERE id = ANY($1::text[])', [removed]);
       for (const s of submissions) {
+        if (tomb.has(s.id)) continue;
         await client.query(
           'INSERT INTO player_submissions (id, data) VALUES ($1, $2::jsonb) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data',
           [s.id, JSON.stringify(s)]
@@ -5164,13 +5396,22 @@ async function saveSubmissions(submissions) {
     return;
   }
   if (sqliteDb) {
-    const stmt = sqliteDb.prepare('INSERT INTO player_submissions (id, data) VALUES (?, ?)');
+    const stmt = sqliteDb.prepare('INSERT INTO player_submissions (id, data) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data');
+    const del = sqliteDb.prepare('DELETE FROM player_submissions WHERE id = ?');
     sqliteDb.exec('BEGIN IMMEDIATE');
-    sqliteDb.exec('DELETE FROM player_submissions');
-    for (const s of submissions) {
-      stmt.run(s.id, JSON.stringify(s));
+    try {
+      const tomb = new Set(sqliteDb.prepare('SELECT id FROM player_submission_tombstones').all().map((r) => r.id));
+      if (removed === null) sqliteDb.exec('DELETE FROM player_submissions');
+      else for (const id of removed) del.run(id);
+      for (const s of submissions) {
+        if (tomb.has(s.id)) continue;
+        stmt.run(s.id, JSON.stringify(s));
+      }
+      sqliteDb.exec('COMMIT');
+    } catch (error) {
+      try { sqliteDb.exec('ROLLBACK'); } catch {}
+      throw error;
     }
-    sqliteDb.exec('COMMIT');
     return;
   }
 }
@@ -5827,6 +6068,11 @@ function renderAdminReportsPanel() {
       <p class="aa-muted" style="margin-bottom:.75rem;">Open reports from Fish Tank posts, replies and Poker Profiles. Our published commitment is review within 24 hours. <strong>Remove</strong> hides the content (profiles become rejected); <strong>Dismiss</strong> closes the reports without changes. Ban repeat offenders from ATM Accounts.</p>
       <div id="rpList"><div class="notice">Loading reports…</div></div>
       <p class="aa-status" id="rpStatus" role="status"></p>
+      <h3 style="margin:1.5rem 0 .5rem;">Photo cleanup (deleted accounts)</h3>
+      <p class="aa-muted" style="margin-bottom:.5rem;">Photos from deleted accounts are removed automatically and retried every 10 minutes. Items still used by other content are never deleted. If Cloudinary deletion isn't configured, delete the image in Cloudinary yourself, then press <strong>Mark removed</strong>.</p>
+      <div id="mqList"><div class="notice">Loading…</div></div>
+      <div class="aa-row"><button id="mqRun" class="secondary" type="button">Run cleanup now</button></div>
+      <p class="aa-status" id="mqStatus" role="status"></p>
     </div>
     <script>
     (function () {
@@ -5868,8 +6114,36 @@ function renderAdminReportsPanel() {
           });
         }).catch(function (e) { list.innerHTML = '<div class="notice">Could not load reports: ' + esc(e.message) + '</div>'; });
       }
-      document.getElementById('rpRefresh').addEventListener('click', load);
-      window.rpShowReports = load;
+      function loadMedia() {
+        var box = document.getElementById('mqList');
+        api('/api/admin/media-deletions').then(function (d) {
+          var c = d.counts || {};
+          var head = '<p class="aa-muted">Pending: ' + (c.pending || 0) + ' · Failed: ' + (c.failed || 0) + ' · In use (kept): ' + (c.in_use || 0) + ' · Done: ' + (c.done || 0)
+            + (d.cloudinary_delete_configured ? '' : ' · <strong>Cloudinary auto-delete not configured</strong>') + '</p>';
+          var items = d.items || [];
+          box.innerHTML = head + (items.length ? items.map(function (it) {
+            return '<div class="aa-card" style="border:1px solid var(--felt);padding:.6rem;margin-bottom:.4rem;">'
+              + '<div class="aa-card-head"><span class="aa-badge">' + esc(it.status) + '</span><span class="aa-muted">' + esc(it.storage) + ' · ' + esc(it.attempts) + ' attempt(s) · ' + when(it.created_at) + '</span></div>'
+              + '<div class="aa-item"><a href="' + esc(it.url) + '" target="_blank" rel="noopener">' + esc(it.url) + '</a>' + (it.last_error ? '<p class="aa-muted">' + esc(it.last_error) + '</p>' : '') + '</div>'
+              + '<div class="aa-row"><button type="button" class="secondary" data-mq="retry" data-id="' + esc(it.id) + '">Retry</button><button type="button" class="secondary" data-mq="mark_removed" data-id="' + esc(it.id) + '">Mark removed</button></div></div>';
+          }).join('') : '<div class="notice">Nothing waiting.</div>');
+          box.querySelectorAll('[data-mq]').forEach(function (b) {
+            b.addEventListener('click', function () {
+              var action = b.getAttribute('data-mq');
+              if (action === 'mark_removed' && !window.confirm('Only mark this removed after deleting it in Cloudinary. Continue?')) return;
+              b.disabled = true;
+              api('/api/admin/media-deletions/' + encodeURIComponent(b.getAttribute('data-id')) + '/' + action, {}).then(function () { loadMedia(); })
+                .catch(function (e) { b.disabled = false; document.getElementById('mqStatus').textContent = e.message; });
+            });
+          });
+        }).catch(function (e) { box.innerHTML = '<div class="notice">Could not load: ' + esc(e.message) + '</div>'; });
+      }
+      document.getElementById('mqRun').addEventListener('click', function () {
+        api('/api/admin/media-deletions/run', {}).then(function (r) { document.getElementById('mqStatus').textContent = 'Processed ' + (r.processed || 0) + '.'; loadMedia(); })
+          .catch(function (e) { document.getElementById('mqStatus').textContent = e.message; });
+      });
+      document.getElementById('rpRefresh').addEventListener('click', function () { load(); loadMedia(); });
+      window.rpShowReports = function () { load(); loadMedia(); };
       api('/api/admin/reports').then(function (d) {
         var n = (d.items || []).length;
         var tab = document.querySelector('.admin-tab[data-panel="reportsPanel"]');
@@ -7711,7 +7985,7 @@ function renderPrivacyPage() {
   <h2>Consent Logs</h2>
   <p>Consent records are retained as a legal compliance requirement, including after account deletion.</p>
   <h2>Deleting Your Account and Data</h2>
-  <p>Delete your account any time from My ATM &rarr; Delete my account, or at <a href="/account/delete">atmwithnopin.com/account/delete</a>. This permanently deletes your account, Poker Profile, Fish Tank posts, replies and likes, blocks, the reports you filed and your sessions. We keep consent records (above) and anonymous Rail posts (not linked to accounts). Photos you uploaded may remain on our image host until removed; email us and we will remove them. You can also email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> to request deletion of a Rail post or any other data.</p>
+  <p>Delete your account any time from My ATM &rarr; Delete my account, or at <a href="/account/delete">atmwithnopin.com/account/delete</a>. This permanently deletes your account, your Poker Profile and any older Poker Profiles submitted with your verified email address, the photos uploaded to those profiles, your Fish Tank posts, replies and likes, blocks, the reports you filed and your sessions. Photos are removed from our image storage automatically, usually within an hour, and in any case within 30 days. We keep consent records (above) and anonymous Rail posts (not linked to accounts). You can also email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> to request deletion of a Rail post or any other data.</p>
   <h2>Age</h2>
   <p>ATMNOPIN™ is for adults 21 and older and is not directed to children. We do not knowingly collect data from anyone under 21.</p>
   <h2>Contact</h2>
@@ -11205,11 +11479,12 @@ function renderTermsAcceptancePage(next) {
 function renderAccountDeletePage(user) {
   const what = `<ul class="atm-del-list">
         <li>Your ATM account, @username, display name, email address and avatar choice</li>
-        <li>Your Poker Profile (it leaves the Community Wall and your /players page)</li>
+        <li>Your Poker Profile (it leaves the Community Wall and your /players page), plus any older Poker Profiles submitted with your verified email address</li>
+        <li>Photos you uploaded to those profiles (removed from our image storage automatically, usually within an hour)</li>
         <li>Your Fish Tank posts, replies and likes</li>
         <li>Your blocks and the reports you filed, and every signed-in session</li>
       </ul>
-      <p class="muted">We keep consent records (legal compliance) and anonymous posts on The Rail (not linked to accounts). Photos you uploaded may remain on our image host until removed: email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> and we will remove them.</p>`;
+      <p class="muted">We keep consent records (legal compliance) and anonymous posts on The Rail (not linked to accounts). If a photo can't be removed automatically we remove it manually within 30 days. Questions: <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a>.</p>`;
   const body = user ? `
       <p>Signed in as <strong>@${escapeHtml(user.username || '')}</strong> <span class="muted">${escapeHtml(user.email)}</span></p>
       <p>Deleting your account is permanent and cannot be undone. This removes:</p>
@@ -11515,11 +11790,11 @@ function defaultWildlifeExplanation(species) {
 // Single-row write: avoids the load-all/save-all rewrite in saveSubmissions()
 // so a concurrent writer can't clobber (or be clobbered by) this insert.
 async function insertPlayerSubmissionRow(s) {
-  await identityRun(
+  await withSubmissionsWriteLock(() => identityRun(
     'INSERT INTO player_submissions (id, data) VALUES ($1, $2::jsonb)',
     'INSERT INTO player_submissions (id, data) VALUES (?, ?)',
     [s.id, JSON.stringify(s)]
-  );
+  ));
 }
 
 async function deletePlayerSubmissionRow(id) {
@@ -13093,6 +13368,8 @@ const ADMIN_ACCOUNT_ERROR_STATUS = {
   INVALID_STATUS: 400, INVALID_FILTER: 400, INVALID_TRANSITION: 409, STATUS_UNCHANGED: 409, STATUS_CONFLICT: 409,
   USER_NOT_FOUND: 404, COMMUNITY_POST_NOT_FOUND: 404, COMMUNITY_REPLY_NOT_FOUND: 404,
   REPORT_INVALID_TARGET: 400, REPORT_INVALID_ACTION: 400, REPORT_TARGET_NOT_FOUND: 404,
+  MEDIA_INVALID_ACTION: 400,
+  MEDIA_NOT_FOUND: 404,
 };
 
 function adminAccountError(res, where, err) {
@@ -13176,6 +13453,32 @@ async function handleAdminAccountRoutes(req, res, pathname) {
       const result = await resolveContentReports(String(body.target_type || ''), String(body.target_id || ''), String(body.action || ''));
       sendAuthJson(res, 200, { ok: true, ...result });
     } catch (err) { adminAccountError(res, 'reports-resolve', err); }
+    return true;
+  }
+
+  // Uploaded-photo cleanup after account deletion (durable, retryable queue).
+  if (pathname === '/api/admin/media-deletions' && method === 'GET') {
+    try { sendAuthJson(res, 200, { ok: true, ...(await listMediaDeletionQueue()), cloudinary_delete_configured: !!(process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET) }); } catch (err) { adminAccountError(res, 'media-list', err); }
+    return true;
+  }
+  if (pathname === '/api/admin/media-deletions/run') {
+    if (method !== 'POST') { sendAuthJson(res, 405, { ok: false, error: 'Method not allowed.' }); return true; }
+    const body = await readAdminAccountJson(req, res);
+    if (!body) return true;
+    try { sendAuthJson(res, 200, { ok: true, ...(await processMediaDeletionQueue()) }); } catch (err) { adminAccountError(res, 'media-run', err); }
+    return true;
+  }
+  const mediaMatch = pathname.match(/^\/api\/admin\/media-deletions\/([^/]+)\/(retry|mark_removed)$/);
+  if (mediaMatch) {
+    if (method !== 'POST') { sendAuthJson(res, 405, { ok: false, error: 'Method not allowed.' }); return true; }
+    const body = await readAdminAccountJson(req, res);
+    if (!body) return true;
+    try {
+      const changed = await updateMediaDeletionItem(mediaMatch[1], mediaMatch[2]);
+      if (!changed) throw identityError('MEDIA_NOT_FOUND', 'Item not found.');
+      if (mediaMatch[2] === 'retry') await processMediaDeletionQueue();
+      sendAuthJson(res, 200, { ok: true });
+    } catch (err) { adminAccountError(res, 'media-update', err); }
     return true;
   }
 
@@ -14912,6 +15215,12 @@ async function start() {
   server.listen(PORT, () => {
     console.log(`ATM is open on port ${PORT} 🏧`);
   });
+  // Retry pending uploaded-media deletions (account deletion) every 10 minutes.
+  const runMediaQueue = () => processMediaDeletionQueue().then((r) => {
+    if (r && (r.done || r.failed)) console.log(`[media] deletion queue: ${r.done} done, ${r.pending} pending, ${r.failed} failed`);
+  }).catch((err) => console.error('[media] queue run failed:', err && err.code ? err.code : 'error'));
+  setTimeout(runMediaQueue, 30 * 1000).unref();
+  setInterval(runMediaQueue, 10 * 60 * 1000).unref();
 }
 
 // `node server.js` (Railway / npm start) boots the server. Requiring the file
@@ -14987,6 +15296,15 @@ module.exports = {
   unblockUser,
   listBlockedUsers,
   deleteUserAccount,
+  profilesOwnedForDeletion,
+  collectUploadedMediaUrls,
+  cloudinaryPublicIdFromUrl,
+  processMediaDeletionQueue,
+  listMediaDeletionQueue,
+  updateMediaDeletionItem,
+  loadSubmissions,
+  saveSubmissions,
+  insertPlayerSubmissionRow,
   recordUserTermsAcceptance,
   getUserTermsVersion,
   ACCOUNT_TERMS_VERSION,
