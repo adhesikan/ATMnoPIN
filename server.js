@@ -838,6 +838,8 @@ const AUTH_RATE_LIMITS = {
   community_report_user: { limit: 20, windowMs: 60 * 60 * 1000 }, // content reports filed
   community_block_user: { limit: 60, windowMs: 60 * 60 * 1000 }, // block/unblock changes
   account_delete_ip: { limit: 10, windowMs: 60 * 60 * 1000 }, // account deletion attempts
+  admin_login_ip: { limit: 10, windowMs: 15 * 60 * 1000 }, // failed /admin logins per client IP
+  admin_login_global: { limit: 50, windowMs: 60 * 60 * 1000 }, // failed /admin logins across all clients
 };
 const authRateBuckets = new Map();
 
@@ -10105,9 +10107,17 @@ function verifyAdmin(req) {
   return session;
 }
 
+// Constant-time comparison (both sides hashed to equal-length digests first).
+function safeEqualString(a, b) {
+  const da = crypto.createHash('sha256').update(String(a)).digest();
+  const db = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(da, db);
+}
+
 function checkPassword(password) {
-  if (ADMIN_PASSWORD_HASH) return hash(password) === ADMIN_PASSWORD_HASH;
-  if (ADMIN_PASSWORD) return password === ADMIN_PASSWORD;
+  if (typeof password !== 'string' || !password) return false;
+  if (ADMIN_PASSWORD_HASH) return safeEqualString(hash(password), ADMIN_PASSWORD_HASH);
+  if (ADMIN_PASSWORD) return safeEqualString(password, ADMIN_PASSWORD);
   return false;
 }
 
@@ -12876,13 +12886,26 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/admin/login' && req.method === 'POST') {
     try {
+      // Brute-force protection: failed attempts are limited per client IP and
+      // globally (the global cap also covers spoofed X-Forwarded-For values).
+      const loginIp = getAuthClientIp(req);
+      if (!authRateAllowed('admin_login_ip', loginIp) || !authRateAllowed('admin_login_global', 'all')) {
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '900', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ error: 'Too many failed sign-in attempts. Try again later.' }));
+        return;
+      }
       const body = await parseJsonBody(req);
       if (!body.email || !body.password) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Email and password are required.' }));
         return;
       }
-      if (body.email !== ADMIN_EMAIL || !checkPassword(body.password)) {
+      const emailOk = !!ADMIN_EMAIL && safeEqualString(String(body.email), ADMIN_EMAIL);
+      const passwordOk = checkPassword(body.password);
+      if (!emailOk || !passwordOk) {
+        authRateRecord('admin_login_ip', loginIp);
+        authRateRecord('admin_login_global', 'all');
+        console.warn('[admin] failed sign-in attempt');
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Invalid admin credentials.' }));
         return;
@@ -14534,6 +14557,7 @@ if (require.main === module) {
 
 module.exports = {
   start,
+  checkPassword,
   initializeDatabase,
   safeLocalNextPath,
   USER_SESSION_COOKIE,
