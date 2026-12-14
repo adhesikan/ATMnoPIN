@@ -88,11 +88,7 @@ jobs:
 
       - name: Verify production config
         working-directory: ${{ env.APP_DIR }}
-        run: |
-          # The iOS project is not synced in this job; copy the shared config so the
-          # cross-platform checks run against the same file.
-          npx cap copy ios >/dev/null
-          node scripts/verify-config.mjs production
+        run: node scripts/verify-config.mjs production android
 
       - name: Assemble debug APK (debug keystore only; no release signing)
         working-directory: ${{ env.APP_DIR }}/android
@@ -154,7 +150,7 @@ jobs:
           # Runner copy only; never committed. Production builds have no ATS exceptions
           # (verify-config.mjs production fails if this key is present).
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" ios/App/App/Info.plist
-          node scripts/verify-config.mjs ci
+          node scripts/verify-config.mjs ci ios
 
       - name: Cache Swift packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

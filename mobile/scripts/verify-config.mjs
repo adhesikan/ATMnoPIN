@@ -1,5 +1,7 @@
 // Fails (exit 1) unless the synced native projects match the expected mode.
-//   node scripts/verify-config.mjs [production|ci]   (default: production)
+//   node scripts/verify-config.mjs [production|ci] [all|android|ios]   (defaults: production all)
+// The platform argument limits which synced capacitor.config.json files are
+// required (a CI job syncs one platform); committed native files are always checked.
 // Run after `cap sync`. CI runs it for both platforms before building.
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -7,6 +9,11 @@ import path from "node:path";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const mode = process.argv[2] || "production";
+const platformArg = process.argv[3] || "all";
+if (!["all", "android", "ios"].includes(platformArg)) {
+  console.error(`Unknown platform "${platformArg}"`);
+  process.exit(1);
+}
 const EXPECT = {
   production: { start: "https://atmwithnopin.com/", hosts: ["atmwithnopin.com", "www.atmwithnopin.com"] },
   ci: { start: "http://localhost:3000/", hosts: ["localhost"] },
@@ -34,7 +41,7 @@ const synced = [
   ["android", "android/app/src/main/assets/capacitor.config.json"],
   ["ios", "ios/App/App/capacitor.config.json"],
 ];
-for (const [platform, rel] of synced) {
+for (const [platform, rel] of synced.filter(([p]) => platformArg === "all" || p === platformArg)) {
   if (!existsSync(path.join(root, rel))) {
     check(false, `${platform}: ${rel} exists (run cap sync)`);
     continue;
