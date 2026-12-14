@@ -4,6 +4,10 @@
 */
 (async function() {
   try {
+    // Website-only analytics: never runs inside the ATM with No PIN apps
+    // (Capacitor native runtime or the app's user-agent marker).
+    const cap = window.Capacitor;
+    if ((cap && cap.isNativePlatform && cap.isNativePlatform()) || /ATMwithNoPINApp\//.test(navigator.userAgent)) return;
     const { initializeApp, getApps } = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js");
     const { getFirestore, addDoc, collection, serverTimestamp } = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js");
 

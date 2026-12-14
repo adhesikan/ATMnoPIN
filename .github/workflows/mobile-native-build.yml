@@ -1,0 +1,258 @@
+# ATM with No PIN: native app builds (Capacitor). Adapted from the Sunfish
+# Mobile Accelerator candidate workflow (JobSafeAI feature/mobile-phase1).
+#
+#   android: production-mode config → verify → debug APK (debug keystore; never launched in CI)
+#   ios:     ci-mode config → unsigned Simulator .app → launch smoke test against a
+#            synthetic local server on the runner (temp SQLite, no keys, fetch stubbed),
+#            then an offline-screen test with that server stopped.
+#
+# Never deploys, never signs for release, never publishes, never contacts
+# atmwithnopin.com, Railway, Postgres, Firebase, OpenAI or Resend. Railway does
+# not read .github/ or mobile/.
+name: Mobile native build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ios_launch_smoke:
+        description: "Boot an iOS simulator, launch the app and capture screenshots"
+        type: boolean
+        default: true
+      ios_runner:
+        description: "Runner label for the iOS job (Capacitor 9 needs Xcode 27)"
+        type: string
+        default: xcode-27
+      xcode_version:
+        description: "Xcode version on that runner"
+        type: string
+        default: "27.1"
+  # TEMPORARY (Phase 1 proof runs): workflow_dispatch only works once the file is
+  # on the default branch. Remove this push trigger after the runs.
+  push:
+    branches: [feature/mobile-phase1]
+    paths:
+      - "mobile/**"
+      - ".github/workflows/mobile-native-build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-native-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_DIR: mobile
+  XCODE_APP: /Applications/Xcode_${{ inputs.xcode_version || '27.1' }}.app
+  JAVA_VERSION: "21"
+  NPM_CONFIG_FUND: "false"
+  NPM_CONFIG_AUDIT: "false"
+
+jobs:
+  android:
+    name: Android debug APK (production config)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ env.APP_DIR }}/.nvmrc
+          cache: npm
+          cache-dependency-path: ${{ env.APP_DIR }}/package-lock.json
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/feature/mobile-phase1' }}
+
+      - name: Guard - no server.url
+        run: |
+          if grep -qE '^\s*url\s*:' "$APP_DIR/capacitor.config.ts"; then
+            echo "::error::capacitor server.url must not be set"; exit 1
+          fi
+
+      - name: Install Capacitor packages, prepare www (production) and sync Android
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npm ci
+          node scripts/prepare-www.mjs production
+          npx cap sync android
+
+      - name: Verify production config
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          # The iOS project is not synced in this job; copy the shared config so the
+          # cross-platform checks run against the same file.
+          npx cap copy ios >/dev/null
+          node scripts/verify-config.mjs production
+
+      - name: Assemble debug APK (debug keystore only; no release signing)
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Verify APK
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          test -f "$apk"
+          unzip -l "$apk" | grep -q 'assets/public/offline.html' || { echo "::error::bundled offline screen missing"; exit 1; }
+          unzip -p "$apk" assets/public/start-config.js | grep -q '"https://atmwithnopin.com/"' || { echo "::error::wrong start URL"; exit 1; }
+          if unzip -p "$apk" assets/capacitor.config.json | grep -q '"url"'; then echo "::error::server.url present"; exit 1; fi
+          "$ANDROID_HOME"/build-tools/37.0.0/aapt2 dump badging "$apk" | grep -E "^package:|sdkVersion|targetSdkVersion|application-label:" || true
+          ls -la "$apk"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: atmwithnopin-android-debug-apk
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+          if-no-files-found: error
+
+  ios:
+    name: iOS simulator build (unsigned) + launch smoke
+    runs-on: ${{ inputs.ios_runner || 'xcode-27' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ env.APP_DIR }}/.nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ${{ env.APP_DIR }}/package-lock.json
+
+      - name: Select pinned Xcode
+        run: |
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install Capacitor packages, prepare www (ci) and sync iOS
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npm ci
+          node scripts/prepare-www.mjs ci
+          ATM_MOBILE_MODE=ci npx cap sync ios
+
+      - name: CI-only ATS exception for the local synthetic server
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          # Runner copy only; never committed. Production builds have no ATS exceptions
+          # (verify-config.mjs production fails if this key is present).
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" ios/App/App/Info.plist
+          node scripts/verify-config.mjs ci
+
+      - name: Cache Swift packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.APP_DIR }}/ios/App/build/SourcePackages
+          key: spm-${{ runner.os }}-xcode${{ inputs.xcode_version || '27.1' }}-${{ hashFiles(format('{0}/ios/App/CapApp-SPM/Package.swift', env.APP_DIR), format('{0}/package-lock.json', env.APP_DIR)) }}
+
+      - name: Build for iOS Simulator (code signing disabled)
+        working-directory: ${{ env.APP_DIR }}/ios/App
+        run: |
+          set -euo pipefail
+          if ! xcodebuild \
+            -project App.xcodeproj \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build > xcodebuild.log 2>&1; then
+            grep -E 'error:' xcodebuild.log | head -40 || true
+            tail -40 xcodebuild.log
+            echo "::error::xcodebuild failed"; exit 1
+          fi
+          grep -E '^\*\* BUILD' xcodebuild.log
+          app=$(find build/Build/Products/Debug-iphonesimulator -maxdepth 1 -name '*.app' | head -1)
+          test -n "$app"
+          test -f "$app/public/offline.html" || { echo "::error::bundled offline screen missing from .app"; exit 1; }
+          test -f "$app/PrivacyInfo.xcprivacy" || { echo "::error::privacy manifest missing from .app"; exit 1; }
+          echo "APP_PATH=$PWD/$app" >> "$GITHUB_ENV"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/ATMwithNoPIN-simulator-ci.app.zip"
+
+      - name: Install site dependencies for the synthetic server
+        if: ${{ github.event_name == 'push' || inputs.ios_launch_smoke }}
+        run: npm ci
+
+      - name: Simulator launch smoke test (synthetic local server)
+        if: ${{ github.event_name == 'push' || inputs.ios_launch_smoke }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/requests.log"; : > "$log"
+          PORT=3000 REQUEST_LOG="$log" node "$APP_DIR/scripts/ci-synthetic-server.cjs" > "$RUNNER_TEMP/server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/server.pid"
+          for i in $(seq 1 60); do curl -sf -o /dev/null http://localhost:3000/ && break; sleep 1; done
+          curl -sf -o /dev/null http://localhost:3000/ || { cat "$RUNNER_TEMP/server.log"; echo "::error::synthetic server did not start"; exit 1; }
+          : > "$log"   # drop the readiness probes
+
+          udid=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | test("^iPhone"))][0].udid')
+          test -n "$udid" && test "$udid" != "null"
+          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 || true
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP_PATH/Info.plist")
+          echo "BUNDLE_ID=$bundle_id" >> "$GITHUB_ENV"
+          xcrun simctl install "$udid" "$APP_PATH"
+          xcrun simctl launch "$udid" "$bundle_id"
+          sleep 25
+          xcrun simctl spawn "$udid" launchctl list | grep -q "$bundle_id" || { echo "::error::app not running after launch"; exit 1; }
+          xcrun simctl io "$udid" screenshot "$RUNNER_TEMP/ios-home.png"
+
+          echo "--- requests seen by the synthetic server ---"; cat "$log"
+          grep -qx 'GET / app=1' "$log" || { echo "::error::WebView did not load the site with the ATMwithNoPINApp UA marker"; exit 1; }
+          grep -qx 'GET /app-shell.js app=1' "$log" || { echo "::error::app-shell.js not loaded in-app"; exit 1; }
+          if grep -q '^GET /visitor-tracker.js' "$log"; then echo "::error::visitor tracker loaded in-app"; exit 1; fi
+
+      - name: Offline screen test (server stopped)
+        if: ${{ github.event_name == 'push' || inputs.ios_launch_smoke }}
+        run: |
+          set -euo pipefail
+          kill "$(cat "$RUNNER_TEMP/server.pid")" || true
+          sleep 2
+          curl -s -o /dev/null --max-time 3 http://localhost:3000/ && { echo "::error::server still up"; exit 1; } || true
+          xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" || true
+          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
+          sleep 15
+          xcrun simctl spawn "$SIM_UDID" launchctl list | grep -q "$BUNDLE_ID" || { echo "::error::app not running in offline test"; exit 1; }
+          xcrun simctl io "$SIM_UDID" screenshot "$RUNNER_TEMP/ios-offline.png"
+          xcrun simctl spawn "$SIM_UDID" log show --last 3m --style compact --predicate 'process == "App"' > "$RUNNER_TEMP/ios-launch.log" || true
+          grep -E 'Capacitor|Loading app|offline|error' "$RUNNER_TEMP/ios-launch.log" | head -30 || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: atmwithnopin-ios-simulator-app-ci
+          path: ${{ runner.temp }}/ATMwithNoPIN-simulator-ci.app.zip
+          retention-days: 14
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: atmwithnopin-ios-smoke
+          path: |
+            ${{ runner.temp }}/ios-home.png
+            ${{ runner.temp }}/ios-offline.png
+            ${{ runner.temp }}/ios-launch.log
+            ${{ runner.temp }}/requests.log
+            ${{ runner.temp }}/server.log
+            ${{ env.APP_DIR }}/ios/App/xcodebuild.log
+          retention-days: 14
+          if-no-files-found: ignore

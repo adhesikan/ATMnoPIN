@@ -139,7 +139,7 @@ async function main() {
   check('has CASH / TOURNAMENTS / BOTH', ['value="cash"', 'value="tournaments"', 'value="both"', '>CASH<', '>TOURNAMENTS<', '>BOTH<'].every((s) => page.includes(s)));
   check('has style choices', ['AGGRESSIVE', 'TIGHT', 'LOOSE', 'TRICKY', 'NO IDEA 😂'].every((s) => page.includes(`>${s}<`)));
   check('has optional 500-char clue', page.includes('name="player_clue" maxlength="500"') && page.includes('A habit, story, strength, weakness, bad beat, accomplishment — anything.'));
-  check('has consent checkbox', page.includes('type="checkbox" id="aipConsent"') && page.includes('I can review it before anything is published.'));
+  check('has consent checkbox', page.includes('type="checkbox" id="aipConsent"') && page.includes('I can review the result before anything is published.') && page.includes('sent to OpenAI, a third-party AI service'));
   check('has ✨ CREATE MY POKER PROFILE', page.includes('✨ CREATE MY POKER PROFILE'));
   check('no photo / social / casino / hometown fields', !/type="file"|name="(photo|social_link|favorite_casino|city|bad_beat_story|biggest_goal)"/.test(page));
   check('preview has KEEP IT / REGENERATE / EDIT', ['>KEEP IT<', '>REGENERATE<', '>EDIT<'].every((s) => page.includes(s)));

@@ -218,6 +218,30 @@ async function initializeDatabase() {
         PRIMARY KEY (post_id, user_id)
       );
     `);
+    // Mobile app readiness (UGC safety) — reports + user blocks. Additive only.
+    sqliteDb.exec(`
+      CREATE TABLE IF NOT EXISTS content_reports (
+        id TEXT PRIMARY KEY,
+        reporter_user_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        target_user_id TEXT,
+        reason TEXT NOT NULL,
+        details TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open',
+        created_at TEXT NOT NULL,
+        resolved_at TEXT,
+        resolution TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_content_reports_once ON content_reports (reporter_user_id, target_type, target_id);
+      CREATE INDEX IF NOT EXISTS idx_content_reports_status ON content_reports (status, created_at);
+      CREATE TABLE IF NOT EXISTS user_blocks (
+        blocker_user_id TEXT NOT NULL,
+        blocked_user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (blocker_user_id, blocked_user_id)
+      );
+    `);
     return;
   }
 
@@ -372,6 +396,30 @@ async function initializeDatabase() {
         user_id TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL,
         PRIMARY KEY (post_id, user_id)
+      );
+    `);
+    // Mobile app readiness (UGC safety) — reports + user blocks. Additive only.
+    await pgPool.query(`
+      CREATE TABLE IF NOT EXISTS content_reports (
+        id TEXT PRIMARY KEY,
+        reporter_user_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        target_user_id TEXT,
+        reason TEXT NOT NULL,
+        details TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open',
+        created_at TIMESTAMPTZ NOT NULL,
+        resolved_at TIMESTAMPTZ,
+        resolution TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_content_reports_once ON content_reports (reporter_user_id, target_type, target_id);
+      CREATE INDEX IF NOT EXISTS idx_content_reports_status ON content_reports (status, created_at);
+      CREATE TABLE IF NOT EXISTS user_blocks (
+        blocker_user_id TEXT NOT NULL,
+        blocked_user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (blocker_user_id, blocked_user_id)
       );
     `);
   }
@@ -787,6 +835,9 @@ const AUTH_RATE_LIMITS = {
   community_post_user: { limit: 10, windowMs: 60 * 60 * 1000 }, // successful Community posts
   community_reply_user: { limit: 30, windowMs: 60 * 60 * 1000 }, // successful Community replies
   community_like_user: { limit: 120, windowMs: 60 * 60 * 1000 }, // like/unlike toggles
+  community_report_user: { limit: 20, windowMs: 60 * 60 * 1000 }, // content reports filed
+  community_block_user: { limit: 60, windowMs: 60 * 60 * 1000 }, // block/unblock changes
+  account_delete_ip: { limit: 10, windowMs: 60 * 60 * 1000 }, // account deletion attempts
 };
 const authRateBuckets = new Map();
 
@@ -987,7 +1038,22 @@ function cleanCommunityBody(value) {
     .trim();
   if (!body) return { error: 'Write something first.' };
   if (Array.from(body).length > COMMUNITY_BODY_MAX) return { error: `Keep it to ${COMMUNITY_BODY_MAX} characters or fewer.` };
+  if (containsBlockedCommunityTerm(body)) return { error: "That includes language that isn't allowed in The Fish Tank. See the Community Guidelines." };
   return { body };
+}
+
+// Objectionable-content filter (App Store guideline 1.2): a short, conservative
+// list of slurs rejected before anything is stored. Reports + admin review
+// handle everything else. Matching ignores case, separators and common
+// character swaps so simple obfuscation does not slip through.
+const COMMUNITY_BLOCKED_TERM_PATTERNS = [
+  /n+[i1!|]+g+[e3]+r+/, /n+[i1!|]+g+g+[a@4]+/, /f+[a@4]+g+g+[o0]+t+/, /f+[a@4]+g+s?\b/, /k+[i1!|]+k+[e3]+s?\b/,
+  /\bs+p+[i1!|]+c+k?s?\b/, /c+h+[i1!|]+n+k+s?\b/, /t+r+[a@4]+n+n+(y|[i1!|]+[e3])s?\b/, /\br+[e3]+t+[a@4]+r+d+s?\b/, /w+[e3]+t+b+[a@4]+c+k+/,
+];
+function containsBlockedCommunityTerm(text) {
+  const norm = String(text || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\s._\-*~'"`]+/g, (m) => (/\s/.test(m) ? ' ' : ''));
+  return COMMUNITY_BLOCKED_TERM_PATTERNS.some((re) => re.test(norm));
 }
 
 // ── ATM Avatars (Sprint 1C.2) ───────────────────────────────────────────────
@@ -1102,6 +1168,10 @@ const COMMUNITY_AUTHOR_JOINS = `JOIN users u ON u.id = x.user_id
   LEFT JOIN user_profile_links upl ON upl.user_id = u.id
   LEFT JOIN player_submissions ps ON ps.id = upl.player_submission_id`;
 
+// Hides authors the viewer has blocked. One "?" = the viewer's user id ('' when
+// signed out, which matches no block row).
+const COMMUNITY_NOT_BLOCKED_SQL = 'AND NOT EXISTS (SELECT 1 FROM user_blocks ub WHERE ub.blocker_user_id = ? AND ub.blocked_user_id = x.user_id)';
+
 function communityPostQuery(where, order, limit) {
   const base = (author, active) => `SELECT x.id, x.body, x.created_at, c.slug AS channel_slug, c.name AS channel_name, ${author},
     (SELECT COUNT(*) FROM community_likes l WHERE l.post_id = x.id) AS like_count,
@@ -1110,7 +1180,7 @@ function communityPostQuery(where, order, limit) {
   FROM community_posts x
   JOIN community_channels c ON c.id = x.channel_id AND c.is_active = ${active}
   ${COMMUNITY_AUTHOR_JOINS}
-  WHERE x.deleted_at IS NULL ${where}
+  WHERE x.deleted_at IS NULL ${COMMUNITY_NOT_BLOCKED_SQL} ${where}
   ORDER BY ${order}${limit ? ' LIMIT ?' : ''}`;
   return communitySql(base(COMMUNITY_AUTHOR_PG, 'TRUE'), base(COMMUNITY_AUTHOR_SQLITE, '1'));
 }
@@ -1158,7 +1228,7 @@ function publicCommunityReply(row) {
 // Newest first. channelSlug '' = all active channels.
 async function loadCommunityFeed({ channelSlug = '', limit = COMMUNITY_FEED_DEFAULT_LIMIT, viewerId = '' } = {}) {
   const n = Math.min(Math.max(parseInt(limit, 10) || COMMUNITY_FEED_DEFAULT_LIMIT, 1), COMMUNITY_FEED_MAX_LIMIT);
-  const params = [String(viewerId || '')];
+  const params = [String(viewerId || ''), String(viewerId || '')];
   let where = '';
   if (channelSlug) { where = 'AND c.slug = ?'; params.push(channelSlug); }
   params.push(n);
@@ -1169,17 +1239,17 @@ async function loadCommunityFeed({ channelSlug = '', limit = COMMUNITY_FEED_DEFA
 // One visible (not deleted, active channel) post, or null.
 async function loadCommunityPost(postId, viewerId = '') {
   if (!COMMUNITY_ID_RE.test(String(postId || ''))) return null;
-  const row = await identityGet(...communityPostQuery('AND x.id = ?', 'x.created_at DESC', false), [String(viewerId || ''), String(postId)]);
+  const row = await identityGet(...communityPostQuery('AND x.id = ?', 'x.created_at DESC', false), [String(viewerId || ''), String(viewerId || ''), String(postId)]);
   return row ? publicCommunityPost(row) : null;
 }
 
 // Oldest first; flat (replies attach directly to the post, never to replies).
-async function loadCommunityReplies(postId) {
+async function loadCommunityReplies(postId, viewerId = '') {
   const q = (author) => `SELECT x.id, x.post_id, x.body, x.created_at, ${author}
     FROM community_replies x ${COMMUNITY_AUTHOR_JOINS}
-    WHERE x.post_id = ? AND x.deleted_at IS NULL
+    WHERE x.post_id = ? AND x.deleted_at IS NULL ${COMMUNITY_NOT_BLOCKED_SQL}
     ORDER BY x.created_at ASC, x.id ASC LIMIT ?`;
-  const rows = await identityAll(...communitySql(q(COMMUNITY_AUTHOR_PG), q(COMMUNITY_AUTHOR_SQLITE)), [String(postId), COMMUNITY_REPLIES_MAX]);
+  const rows = await identityAll(...communitySql(q(COMMUNITY_AUTHOR_PG), q(COMMUNITY_AUTHOR_SQLITE)), [String(postId), String(viewerId || ''), COMMUNITY_REPLIES_MAX]);
   return rows.map(publicCommunityReply);
 }
 
@@ -1454,6 +1524,222 @@ async function adminSoftDeleteCommunityRow(table, id, notFoundCode, notFoundMess
   const existing = await identityGet(...communitySql(`SELECT deleted_at FROM ${table} WHERE id = ?`, `SELECT deleted_at FROM ${table} WHERE id = ?`), [String(id)]);
   if (!existing) throw identityError(notFoundCode, notFoundMessage);
   return { id: String(id), removed: true, already_removed: true, deleted_at: existing.deleted_at };
+}
+
+// ── UGC safety: reports, blocks, account deletion (mobile app readiness) ────
+// App Store 1.2 / 5.1.1(v) and Google Play UGC + account-deletion policies.
+// Targeted, parameterized queries only. Reports are reviewed by admins in the
+// /admin "Reports" tab; blocks hide the blocked author's Fish Tank posts and
+// replies from the blocker only.
+
+// AI data-sharing disclosure (App Store 5.1.2(i)): shown next to every button
+// that sends user-entered text to OpenAI. Tapping the button is the explicit
+// action; the AI-first profile flow also requires a consent checkbox.
+const AI_PROVIDER_DISCLOSURE = 'Uses OpenAI: when you tap this, the text you entered is sent to OpenAI, a third-party AI service, to generate it. We don\'t send your email address.';
+const AI_PROVIDER_DISCLOSURE_HTML = `<p class="small ai-provider-note" style="color:var(--gray);font-size:.66rem;margin-top:.45rem;line-height:1.5;text-transform:none;letter-spacing:0;">${AI_PROVIDER_DISCLOSURE} <a href="/privacy#ai">Privacy Policy</a></p>`;
+
+const CONTENT_REPORT_REASONS = {
+  spam: 'Spam or scam',
+  harassment: 'Harassment or bullying',
+  hate: 'Hate speech or slurs',
+  sexual: 'Sexual or explicit content',
+  violence: 'Violence or threats',
+  personal_info: 'Shares private information',
+  illegal: 'Illegal activity or cheating',
+  other: 'Something else',
+};
+const CONTENT_REPORT_TARGETS = ['community_post', 'community_reply', 'player_profile'];
+const CONTENT_REPORT_DETAILS_MAX = 500;
+
+// Visible target → { id, user_id } (user_id may be null for legacy profiles), or null.
+async function findReportTarget(targetType, targetId) {
+  const id = String(targetId || '');
+  if (targetType === 'community_post' || targetType === 'community_reply') {
+    if (!COMMUNITY_ID_RE.test(id)) return null;
+    const table = targetType === 'community_post' ? 'community_posts' : 'community_replies';
+    const sql = `SELECT id, user_id FROM ${table} WHERE id = ? AND deleted_at IS NULL`;
+    return identityGet(...communitySql(sql, sql), [id]);
+  }
+  if (targetType === 'player_profile') {
+    if (!/^[a-z0-9][a-z0-9-]{0,120}$/i.test(id)) return null;
+    const row = await identityGet(
+      "SELECT ps.id, upl.user_id FROM player_submissions ps LEFT JOIN user_profile_links upl ON upl.player_submission_id = ps.id WHERE ps.data->>'slug' = $1 AND ps.data->>'status' = 'approved' LIMIT 1",
+      "SELECT ps.id, upl.user_id FROM player_submissions ps LEFT JOIN user_profile_links upl ON upl.player_submission_id = ps.id WHERE json_extract(ps.data, '$.slug') = ? AND json_extract(ps.data, '$.status') = 'approved' LIMIT 1",
+      [id]
+    );
+    return row || null;
+  }
+  return null;
+}
+
+// One report per reporter per target (unique index). Returns { created }.
+async function createContentReport({ reporterId, targetType, targetId, reason, details = '' }) {
+  if (!CONTENT_REPORT_TARGETS.includes(targetType)) throw identityError('REPORT_INVALID_TARGET', 'That cannot be reported.');
+  if (!Object.prototype.hasOwnProperty.call(CONTENT_REPORT_REASONS, reason)) throw identityError('REPORT_INVALID_REASON', 'Pick a reason.');
+  const target = await findReportTarget(targetType, targetId);
+  if (!target) throw identityError('REPORT_TARGET_NOT_FOUND', 'That content is no longer available.');
+  if (target.user_id && String(target.user_id) === String(reporterId)) throw identityError('REPORT_OWN_CONTENT', "You can't report your own content.");
+  try {
+    await identityRun(...communitySql(
+      'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ), [crypto.randomUUID(), String(reporterId), targetType, String(target.id), target.user_id ? String(target.user_id) : null, reason, details, 'open', new Date().toISOString()]);
+    return { created: true };
+  } catch (err) {
+    if (isUniqueViolation(err)) return { created: false };
+    throw err;
+  }
+}
+
+async function blockUser(blockerId, blockedId) {
+  if (String(blockerId) === String(blockedId)) throw identityError('BLOCK_SELF', "You can't block yourself.");
+  await identityRun(...communitySql(
+    'INSERT INTO user_blocks (blocker_user_id, blocked_user_id, created_at) VALUES (?, ?, ?) ON CONFLICT (blocker_user_id, blocked_user_id) DO NOTHING',
+    'INSERT INTO user_blocks (blocker_user_id, blocked_user_id, created_at) VALUES (?, ?, ?) ON CONFLICT (blocker_user_id, blocked_user_id) DO NOTHING'
+  ), [String(blockerId), String(blockedId), new Date().toISOString()]);
+}
+
+async function unblockUser(blockerId, blockedId) {
+  const sql = 'DELETE FROM user_blocks WHERE blocker_user_id = ? AND blocked_user_id = ?';
+  return identityRun(...communitySql(sql, sql), [String(blockerId), String(blockedId)]);
+}
+
+// Public identity of accounts this user has blocked (username + display name only).
+async function listBlockedUsers(blockerId) {
+  const sql = `SELECT u.username, u.display_name, b.created_at FROM user_blocks b JOIN users u ON u.id = b.blocked_user_id
+    WHERE b.blocker_user_id = ? ORDER BY b.created_at DESC LIMIT 200`;
+  const rows = await identityAll(...communitySql(sql, sql), [String(blockerId)]);
+  return rows.filter((r) => r.username).map((r) => ({ username: r.username, display_name: r.display_name || '' }));
+}
+
+// Admin queue: open reports grouped per target, newest first, with a safe
+// preview of the reported content. Never returns reporter emails or ids.
+async function listOpenContentReports(limit = 100) {
+  const n = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 200);
+  const sql = `SELECT r.target_type, r.target_id, COUNT(*) AS report_count, MAX(r.created_at) AS last_reported_at,
+      MIN(r.created_at) AS first_reported_at
+    FROM content_reports r WHERE r.status = 'open'
+    GROUP BY r.target_type, r.target_id ORDER BY MAX(r.created_at) DESC LIMIT ?`;
+  const groups = await identityAll(...communitySql(sql, sql), [n]);
+  const out = [];
+  for (const g of groups) {
+    const reasonSql = `SELECT r.reason, r.details, r.created_at, u.username AS reporter_username FROM content_reports r
+      LEFT JOIN users u ON u.id = r.reporter_user_id
+      WHERE r.status = 'open' AND r.target_type = ? AND r.target_id = ? ORDER BY r.created_at DESC LIMIT 20`;
+    const reports = await identityAll(...communitySql(reasonSql, reasonSql), [g.target_type, g.target_id]);
+    let preview = { body: '', author_username: null, public_url: null, removed: true };
+    if (g.target_type === 'community_post' || g.target_type === 'community_reply') {
+      const table = g.target_type === 'community_post' ? 'community_posts' : 'community_replies';
+      const tSql = `SELECT x.body, x.deleted_at, ${g.target_type === 'community_reply' ? 'x.post_id' : 'x.id AS post_id'}, u.username
+        FROM ${table} x LEFT JOIN users u ON u.id = x.user_id WHERE x.id = ?`;
+      const t = await identityGet(...communitySql(tSql, tSql), [g.target_id]);
+      if (t) preview = { body: t.body || '', author_username: t.username || null, public_url: t.deleted_at ? null : `/community/post/${t.post_id}`, removed: !!t.deleted_at };
+    } else if (g.target_type === 'player_profile') {
+      const t = await identityGet(
+        "SELECT data->>'slug' AS slug, data->>'nickname' AS nickname, data->>'name' AS name, data->>'bio' AS bio, data->>'status' AS status FROM player_submissions WHERE id = $1",
+        "SELECT json_extract(data, '$.slug') AS slug, json_extract(data, '$.nickname') AS nickname, json_extract(data, '$.name') AS name, json_extract(data, '$.bio') AS bio, json_extract(data, '$.status') AS status FROM player_submissions WHERE id = ?",
+        [g.target_id]
+      );
+      if (t) preview = { body: `${t.nickname || t.name || ''}${t.bio ? ' — ' + String(t.bio).slice(0, 300) : ''}`, author_username: null, public_url: t.status === 'approved' && t.slug ? `/players/${t.slug}` : null, removed: t.status !== 'approved' };
+    }
+    out.push({
+      target_type: g.target_type,
+      target_id: g.target_id,
+      report_count: Number(g.report_count) || 0,
+      first_reported_at: g.first_reported_at,
+      last_reported_at: g.last_reported_at,
+      target: preview,
+      reports: reports.map((r) => ({ reason: r.reason, reason_label: CONTENT_REPORT_REASONS[r.reason] || r.reason, details: r.details || '', created_at: r.created_at, reporter_username: r.reporter_username || null })),
+    });
+  }
+  return out;
+}
+
+// action 'remove': hides the content (posts/replies soft-deleted; profiles set
+// to 'rejected' so they leave the Community Wall + /players page), then closes
+// every open report on that target. action 'dismiss': closes them, no change.
+async function resolveContentReports(targetType, targetId, action) {
+  if (!CONTENT_REPORT_TARGETS.includes(targetType)) throw identityError('REPORT_INVALID_TARGET', 'Invalid report target.');
+  if (action !== 'remove' && action !== 'dismiss') throw identityError('REPORT_INVALID_ACTION', 'Invalid action.');
+  const id = String(targetId || '');
+  if (action === 'remove') {
+    if (targetType === 'community_post') await adminSoftDeleteCommunityPost(id);
+    else if (targetType === 'community_reply') await adminSoftDeleteCommunityReply(id);
+    else {
+      const changed = await identityRun(
+        "UPDATE player_submissions SET data = jsonb_set(data, '{status}', '\"rejected\"') WHERE id = $1",
+        "UPDATE player_submissions SET data = json_set(data, '$.status', 'rejected') WHERE id = ?",
+        [id]
+      );
+      if (!changed) throw identityError('REPORT_TARGET_NOT_FOUND', 'Profile not found.');
+    }
+  }
+  const sql = "UPDATE content_reports SET status = 'resolved', resolution = ?, resolved_at = ? WHERE target_type = ? AND target_id = ? AND status = 'open'";
+  const closed = await identityRun(...communitySql(sql, sql), [action === 'remove' ? 'removed' : 'dismissed', new Date().toISOString(), targetType, id]);
+  return { target_type: targetType, target_id: id, action, reports_closed: closed };
+}
+
+// Runs fn(run) in one DB transaction; run(pgSql, sqliteSql, params) → rows changed.
+async function identityTransaction(fn) {
+  if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await fn(async (pgSql, sqliteSql, params) => (await client.query(pgSql, params)).rowCount);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  if (sqliteDb) {
+    sqliteDb.exec('BEGIN');
+    try {
+      const result = await fn(async (pgSql, sqliteSql, params) => sqliteDb.prepare(sqliteSql).run(...params).changes);
+      sqliteDb.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try { sqliteDb.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+  throw identityError('IDENTITY_NO_DB', 'No database configured');
+}
+
+// Permanently deletes an ATM account and the data tied to it, in one
+// transaction: Fish Tank posts / replies / likes (plus likes on their posts),
+// blocks in both directions, reports they filed, sessions, verification codes,
+// the profile link and the linked Poker Profile row, then the user row. Open
+// reports about their content are closed as 'account_deleted'.
+// Not covered (documented in the Privacy Policy): consent_log records (legal
+// compliance), anonymous Rail posts (not tied to accounts), images already
+// uploaded to Cloudinary (unsigned uploads cannot be deleted by the server),
+// and routine database backups.
+async function deleteUserAccount(userId) {
+  const uid = String(userId || '');
+  if (!COMMUNITY_ID_RE.test(uid)) throw identityError('USER_NOT_FOUND', 'Account not found');
+  const link = await getUserProfileLink(uid);
+  const q = (sql) => communitySql(sql, sql);
+  return identityTransaction(async (run) => {
+    const counts = {};
+    counts.likes_on_posts = await run(...q('DELETE FROM community_likes WHERE post_id IN (SELECT id FROM community_posts WHERE user_id = ?)'), [uid]);
+    counts.likes = await run(...q('DELETE FROM community_likes WHERE user_id = ?'), [uid]);
+    counts.replies = await run(...q('DELETE FROM community_replies WHERE user_id = ?'), [uid]);
+    counts.posts = await run(...q('DELETE FROM community_posts WHERE user_id = ?'), [uid]);
+    counts.blocks = await run(...q('DELETE FROM user_blocks WHERE blocker_user_id = ? OR blocked_user_id = ?'), [uid, uid]);
+    counts.reports_filed = await run(...q('DELETE FROM content_reports WHERE reporter_user_id = ?'), [uid]);
+    await run(...q("UPDATE content_reports SET status = 'resolved', resolution = 'account_deleted', resolved_at = ? WHERE target_user_id = ? AND status = 'open'"), [new Date().toISOString(), uid]);
+    counts.sessions = await run(...q('DELETE FROM user_sessions WHERE user_id = ?'), [uid]);
+    await run(...q('DELETE FROM email_verification_codes WHERE user_id = ?'), [uid]);
+    await run(...q('DELETE FROM user_profile_links WHERE user_id = ?'), [uid]);
+    counts.profile = link ? await run('DELETE FROM player_submissions WHERE id = $1', 'DELETE FROM player_submissions WHERE id = ?', [String(link.player_submission_id)]) : 0;
+    const users = await run(...q('DELETE FROM users WHERE id = ?'), [uid]);
+    if (!users) throw identityError('USER_NOT_FOUND', 'Account not found');
+    return counts;
+  });
 }
 
 const SEED_POSTS = [
@@ -4800,7 +5086,46 @@ async function loadVisitorLog(limit = 500) {
   return { rows: [], total: 0 };
 }
 
+// ── Native app shell (Capacitor) ─────────────────────────────────────────────
+// The iOS/Android apps (mobile/) load this site in a WebView whose user agent
+// ends with NATIVE_APP_UA_MARKER. That marker is client-controlled, so it is
+// used ONLY for presentation and privacy defaults (skip visitor analytics,
+// hide web-only features) — never for authentication or authorization, which
+// stay exactly as on the web (session cookies + server-side checks).
+const NATIVE_APP_UA_MARKER = 'ATMwithNoPINApp/';
+function isNativeAppRequest(req) {
+  return String((req && req.headers && req.headers['user-agent']) || '').includes(NATIVE_APP_UA_MARKER);
+}
+
+// Inert on the web. In the app (Capacitor bridge present, or the app UA) it
+// marks <html class="atm-app">, extends the viewport under the notch and pads
+// for safe areas. Must come right after the viewport <meta>. Duplicated as-is in
+// index.html and shop.html (static pages), like the nav.
+const APP_SHELL_HEAD = `<script>(function(){try{var C=window.Capacitor,n=!!(C&&C.isNativePlatform&&C.isNativePlatform())||/ATMwithNoPINApp\\//.test(navigator.userAgent);if(!n)return;document.documentElement.classList.add('atm-app');var m=document.querySelector('meta[name=viewport]');if(m&&m.content.indexOf('viewport-fit')<0)m.content+=', viewport-fit=cover';}catch(_){}})();</script>
+  <style>html.atm-app body{padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px);-webkit-tap-highlight-color:transparent;}html.atm-app body::after{content:'';position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top,0px);background:var(--page-bg,var(--black));z-index:2147483000;pointer-events:none;}html.atm-app .ticker-wrap{top:env(safe-area-inset-top,0px);}html.atm-app [data-web-only]{display:none!important;}html.atm-app [data-app-only][hidden]{display:inline-block!important;}</style>`;
+
+// Native share-sheet button: hidden on the web (existing X / Copy Link stay the
+// web behaviour); /app-shell.js wires it to the Capacitor Share plugin in-app.
+function renderNativeShareButton(url, title, className = 'share-btn') {
+  return `<button type="button" class="${escapeHtml(className)}" data-native-share data-app-only hidden data-share-url="${escapeHtml(url)}" data-share-title="${escapeHtml(title)}">Share…</button>`;
+}
+
+// Public files the static fallback may serve: root-level pages/images plus the
+// three client scripts, and /uploads/*. Everything else in the app directory
+// (server source, package files, data/, scripts/, node_modules/, mobile/,
+// dotfiles, docs) is never served.
+const PUBLIC_STATIC_EXTENSIONS = new Set(['.html', '.css', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp']);
+const PUBLIC_STATIC_SCRIPTS = new Set(['/account-nav.js', '/visitor-tracker.js', '/app-shell.js']);
+function isPublicStaticPath(urlPath) {
+  if (typeof urlPath !== 'string' || !urlPath.startsWith('/') || urlPath.includes('\\') || urlPath.includes('..')) return false;
+  if (PUBLIC_STATIC_SCRIPTS.has(urlPath)) return true;
+  const ext = path.extname(urlPath).toLowerCase();
+  if (/^\/uploads\/[\w.-]+$/.test(urlPath)) return PUBLIC_STATIC_EXTENSIONS.has(ext) && ext !== '.html' && ext !== '.svg';
+  return /^\/[\w-][\w.-]*$/.test(urlPath) && PUBLIC_STATIC_EXTENSIONS.has(ext);
+}
+
 function logPageVisit(req, pathname) {
+  if (isNativeAppRequest(req)) return; // the apps collect no visitor analytics
   (async () => {
     try {
       const rawIp = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
@@ -5016,6 +5341,7 @@ function renderLayout(title, body, head = '', opts = {}) {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   ${darkOnly ? '' : THEME_EARLY_SCRIPT}
+  ${APP_SHELL_HEAD}
   <title>${escapeHtml(title)}</title>
   ${head || ''}
   ${head ? '' : '<meta name="description" content="ATMNOPIN™ Poker blog and admin publishing system for table stories, updates, and bad beats." />'}
@@ -5170,6 +5496,7 @@ function renderLayout(title, body, head = '', opts = {}) {
   </script>
   ${darkOnly ? '' : THEME_TOGGLE_SCRIPT}
   <script src="/account-nav.js" defer></script>
+  <script src="/app-shell.js" defer></script>
 </body>
 </html>`;
 }
@@ -5316,6 +5643,67 @@ function renderSubmissionCardHtml(s) {
 
 // ATM Accounts admin tab (Sprint 1C.3). Static markup + script: all data comes
 // from /api/admin/users* and is escaped client-side before insertion.
+// Reports queue (UGC safety). Uses the accounts panel's .aa-* styles.
+function renderAdminReportsPanel() {
+  return `<div id="reportsPanel" style="display:none;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.75rem;flex-wrap:wrap;gap:.5rem;">
+        <h2 style="margin:0;">Reports</h2>
+        <button id="rpRefresh" class="secondary" type="button">Refresh</button>
+      </div>
+      <p class="aa-muted" style="margin-bottom:.75rem;">Open reports from Fish Tank posts, replies and Poker Profiles. Our published commitment is review within 24 hours. <strong>Remove</strong> hides the content (profiles become rejected); <strong>Dismiss</strong> closes the reports without changes. Ban repeat offenders from ATM Accounts.</p>
+      <div id="rpList"><div class="notice">Loading reports…</div></div>
+      <p class="aa-status" id="rpStatus" role="status"></p>
+    </div>
+    <script>
+    (function () {
+      function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+      function when(iso) { var d = new Date(iso); return isNaN(d) ? esc(iso) : d.toLocaleString(); }
+      var labels = { community_post: 'Fish Tank post', community_reply: 'Fish Tank reply', player_profile: 'Poker Profile' };
+      function api(url, body) {
+        var opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' } : { credentials: 'same-origin' };
+        return fetch(url, opts).then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok || !d || d.ok === false) throw new Error((d && d.error) || ('Request failed (' + r.status + ')')); return d; }); });
+      }
+      function load() {
+        var list = document.getElementById('rpList');
+        list.innerHTML = '<div class="notice">Loading reports…</div>';
+        api('/api/admin/reports').then(function (d) {
+          var items = d.items || [];
+          var tab = document.querySelector('.admin-tab[data-panel="reportsPanel"]');
+          if (tab) tab.textContent = 'Reports' + (items.length ? ' (' + items.length + ')' : '');
+          if (!items.length) { list.innerHTML = '<div class="notice">No open reports.</div>'; return; }
+          list.innerHTML = items.map(function (it, i) {
+            var t = it.target || {};
+            return '<div class="aa-card" style="border:1px solid var(--felt);padding:.8rem;margin-bottom:.6rem;">'
+              + '<div class="aa-card-head"><span class="aa-badge">' + esc(labels[it.target_type] || it.target_type) + '</span><span class="aa-handle">' + (t.author_username ? '@' + esc(t.author_username) : '') + '</span><span class="aa-muted">' + esc(it.report_count) + ' report(s) · last ' + when(it.last_reported_at) + '</span>' + (t.removed ? '<span class="aa-badge is-muted">already hidden</span>' : '') + '</div>'
+              + '<div class="aa-item"><p>' + esc(t.body || '(content unavailable)') + '</p>' + (t.public_url ? '<a href="' + esc(t.public_url) + '" target="_blank" rel="noopener">Open ↗</a>' : '') + '</div>'
+              + '<div class="aa-meta">' + (it.reports || []).map(function (r) { return '<span><strong>' + esc(r.reason_label) + '</strong>' + (r.details ? ': ' + esc(r.details) : '') + (r.reporter_username ? ' (@' + esc(r.reporter_username) + ')' : '') + '</span>'; }).join('') + '</div>'
+              + '<div class="aa-row"><button type="button" data-rp="remove" data-i="' + i + '">Remove content</button><button type="button" class="secondary" data-rp="dismiss" data-i="' + i + '">Dismiss</button></div></div>';
+          }).join('');
+          list.querySelectorAll('[data-rp]').forEach(function (b) {
+            b.addEventListener('click', function () {
+              var it = items[Number(b.getAttribute('data-i'))];
+              var action = b.getAttribute('data-rp');
+              if (action === 'remove' && !window.confirm('Remove this ' + (labels[it.target_type] || 'content') + '?')) return;
+              b.disabled = true;
+              api('/api/admin/reports/resolve', { target_type: it.target_type, target_id: it.target_id, action: action }).then(function (r) {
+                document.getElementById('rpStatus').textContent = (action === 'remove' ? 'Removed. ' : 'Dismissed. ') + r.reports_closed + ' report(s) closed.';
+                load();
+              }).catch(function (e) { b.disabled = false; document.getElementById('rpStatus').textContent = e.message; });
+            });
+          });
+        }).catch(function (e) { list.innerHTML = '<div class="notice">Could not load reports: ' + esc(e.message) + '</div>'; });
+      }
+      document.getElementById('rpRefresh').addEventListener('click', load);
+      window.rpShowReports = load;
+      api('/api/admin/reports').then(function (d) {
+        var n = (d.items || []).length;
+        var tab = document.querySelector('.admin-tab[data-panel="reportsPanel"]');
+        if (tab && n) tab.textContent = 'Reports (' + n + ')';
+      }).catch(function () {});
+    })();
+    </script>`;
+}
+
 function renderAdminAccountsPanel() {
   return `<div id="accountsPanel" style="display:none;">
       <style>
@@ -5556,6 +5944,7 @@ function renderAdminPage(submissions = []) {
       <button class="admin-tab" data-panel="wildlifePanel">Poker Wildlife</button>
       <button class="admin-tab" data-panel="communityPanel">Community</button>
       <button class="admin-tab" data-panel="accountsPanel">ATM Accounts</button>
+      <button class="admin-tab" data-panel="reportsPanel">Reports</button>
       <button class="admin-tab" data-panel="visitorsPanel">Visitors</button>
       <button class="admin-tab" data-panel="consentPanel">Consent Log</button>
       <button class="admin-tab" onclick="window.location='/admin/rail'">The Rail ↗</button>
@@ -6380,6 +6769,8 @@ function renderAdminPage(submissions = []) {
           document.getElementById('communityPanel').style.display = btn.dataset.panel === 'communityPanel' ? '' : 'none';
           document.getElementById('accountsPanel').style.display = btn.dataset.panel === 'accountsPanel' ? '' : 'none';
           if (btn.dataset.panel === 'accountsPanel' && window.aaShowAccounts) window.aaShowAccounts();
+          document.getElementById('reportsPanel').style.display = btn.dataset.panel === 'reportsPanel' ? '' : 'none';
+          if (btn.dataset.panel === 'reportsPanel' && window.rpShowReports) window.rpShowReports();
           document.getElementById('visitorsPanel').style.display = btn.dataset.panel === 'visitorsPanel' ? '' : 'none';
           document.getElementById('consentPanel').style.display = btn.dataset.panel === 'consentPanel' ? '' : 'none';
           if (btn.dataset.panel === 'communityPanel') { if (allSubs.length > 0) { subFilter = 'all'; renderSubList(); } else { subsLoaded = false; loadSubList(); } }
@@ -6389,6 +6780,7 @@ function renderAdminPage(submissions = []) {
       });
     </script>
     ${renderAdminAccountsPanel()}
+    ${renderAdminReportsPanel()}
     <div id="visitorsPanel" style="display:none;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.75rem;flex-wrap:wrap;gap:.5rem;">
         <h2 style="margin:0;">Visitor Log</h2>
@@ -6822,6 +7214,7 @@ function renderRailPage(posts, total, page, filters, isAdmin = false) {
           <button type="submit" class="rail-submit-btn" id="railSubmitBtn">Post to The Rail</button>
           <button type="button" class="rail-cancel-btn" onclick="railCloseComposer()">Cancel</button>
         </div>
+        ${AI_PROVIDER_DISCLOSURE_HTML.replace('when you tap this', 'when you tap Rewrite with ATM AI')}
       </form>
     </div>
 
@@ -7027,7 +7420,7 @@ function renderCommunityGuidelinesPage() {
 <div class="cg-hero">
   <p class="eyebrow">&#x2756; ATMNOPIN&#x2122; Community</p>
   <h1 class="cg-h1">Community Guidelines</h1>
-  <p class="cg-lead">The Rail is a poker community space. These rules keep it worth reading.</p>
+  <p class="cg-lead">These rules apply everywhere people post on ATMNOPIN&trade;: The Fish Tank, The Rail and Poker Profiles, on the website and in our apps. They keep it worth reading.</p>
 </div>
 <div class="cg-body">
   <div class="cg-section">
@@ -7040,14 +7433,15 @@ function renderCommunityGuidelinesPage() {
     <div class="cg-rule"><span class="cg-rule-num">06</span><span><strong style="color:var(--offwhite)">No copyrighted uploads without permission.</strong> Hand histories and personal stories are yours to share. Screenshots from other sites, media articles, or others&rsquo; videos need permission.</span></div>
     <div class="cg-rule"><span class="cg-rule-num">07</span><span><strong style="color:var(--offwhite)">No spam.</strong> No promotional posts, affiliate links, or unsolicited offers.</span></div>
     <div class="cg-rule"><span class="cg-rule-num">08</span><span><strong style="color:var(--offwhite)">No illegal content.</strong> This includes discussing soft-play arrangements, casino fraud, or anything that violates applicable law.</span></div>
-    <div class="cg-rule"><span class="cg-rule-num">09</span><span><strong style="color:var(--offwhite)">21+ only.</strong> This is an adult community. You must be at least 21 years old to post, comment, or participate.</span></div>
+    <div class="cg-rule"><span class="cg-rule-num">09</span><span><strong style="color:var(--offwhite)">21+ only.</strong> This is an adult community. You must be at least 21 years old to create an account, post, comment, or participate.</span></div>
     <div class="cg-rule"><span class="cg-rule-num">10</span><span><strong style="color:var(--offwhite)">Moderation is final.</strong> Posts may be edited, rejected, or removed at any time. Accounts may be suspended without notice for violations.</span></div>
   </div>
   <div class="cg-footer-note">
-    <strong style="color:var(--offwhite);">Reporting:</strong> Use the Report button on any post to flag a concern. All reports are reviewed. By posting, you agree that ATMNOPIN™ (Sunfish Technologies LLC) may edit, remove, or republish your content.
+    <strong style="color:var(--offwhite);">Zero tolerance.</strong> There is no place here for objectionable content or abusive users. We filter slurs automatically, and content or accounts that break these rules are removed.<br /><br />
+    <strong style="color:var(--offwhite);">Reporting &amp; blocking:</strong> Use the &#x22EF; menu on any Fish Tank post or reply (or &ldquo;Report this profile&rdquo; on a Poker Profile, or Report on The Rail) to flag a concern. Our moderators review every report within 24 hours and remove violating content and eject the users who posted it. You can also block any account from the same &#x22EF; menu: you won&rsquo;t see their Fish Tank posts or replies, and you can unblock them from My ATM. By posting, you agree that ATMNOPIN™ (Sunfish Technologies LLC) may edit, remove, or republish your content.<br /><br />
     Questions? Email us at <a href="mailto:hello@atmwithnopin.com" style="color:var(--green);">hello@atmwithnopin.com</a>
   </div>
-  <p style="margin-top:1.5rem;"><a href="/rail" style="color:var(--green);font-size:.72rem;text-transform:uppercase;letter-spacing:.1em;">&larr; Back to The Rail</a></p>
+  <p style="margin-top:1.5rem;"><a href="/community" style="color:var(--green);font-size:.72rem;text-transform:uppercase;letter-spacing:.1em;">&larr; The Fish Tank</a> &nbsp;&middot;&nbsp; <a href="/rail" style="color:var(--green);font-size:.72rem;text-transform:uppercase;letter-spacing:.1em;">The Rail</a></p>
 </div>
 `);
 }
@@ -7069,20 +7463,24 @@ function renderTermsPage() {
 <div class="legal-hero">
   <p class="eyebrow">&#x2756; ATMNOPIN&#x2122; Legal</p>
   <h1 class="legal-h1">Terms of Service</h1>
-  <p style="font-size:.68rem;color:#555;margin-top:.4rem;">Version 1.0 &nbsp;&middot;&nbsp; Last updated: July 2026</p>
+  <p style="font-size:.68rem;color:var(--gray);margin-top:.4rem;">Version 1.1 &nbsp;&middot;&nbsp; Last updated: December 2026</p>
 </div>
 <div class="legal-body">
   <div class="legal-todo">&#x26A0; TODO: These terms are placeholder text and must be reviewed and finalized by qualified legal counsel before production use.</div>
   <h2>1. Acceptance of Terms</h2>
-  <p>By accessing or using ATMNOPIN™ (operated by Sunfish Technologies LLC), you agree to be bound by these Terms of Service. If you do not agree, do not use the site.</p>
+  <p>By accessing or using ATMNOPIN™ (operated by Sunfish Technologies LLC), including the ATM with No PIN apps for iOS and Android, you agree to be bound by these Terms of Service. If you do not agree, do not use the site or the apps.</p>
   <h2>2. Age Requirement</h2>
-  <p>You must be at least 21 years of age to use community features including The Rail, Community Wall, and AI Profile Generator. By using these features, you certify that you meet this requirement.</p>
+  <p>You must be at least 21 years of age to create an ATM account or use community features, including The Fish Tank, The Rail, Poker Profiles, the Community Wall and the AI Profile Generator. By creating an account or using these features, you certify that you meet this requirement. ATMNOPIN™ is poker entertainment: it offers no real-money gambling, wagering or prizes.</p>
   <h2>3. User Content</h2>
   <p>You retain ownership of content you post. By submitting content, you grant ATMNOPIN™ a non-exclusive, royalty-free license to display, edit, and remove that content. You are solely responsible for ensuring your content does not violate any laws or third-party rights.</p>
   <h2>4. Prohibited Conduct</h2>
-  <p>Users may not post content that is harassing, defamatory, fraudulent, infringing, or otherwise unlawful. See our <a href="/community-guidelines">Community Guidelines</a> for specifics.</p>
-  <h2>5. Moderation</h2>
-  <p>ATMNOPIN™ reserves the right to edit, remove, or reject any content at any time for any reason. Accounts may be suspended or banned for violations.</p>
+  <p>There is zero tolerance for objectionable content or abusive users. Users may not post content that is harassing, hateful, sexually explicit, threatening, defamatory, fraudulent, infringing, or otherwise unlawful. See our <a href="/community-guidelines">Community Guidelines</a> for specifics.</p>
+  <h2>5. Moderation, Reporting and Blocking</h2>
+  <p>ATMNOPIN™ reserves the right to edit, remove, or reject any content at any time for any reason. Accounts may be suspended or banned for violations. You can report posts, replies and profiles and block other users; we review reports within 24 hours and remove violating content and the users who posted it.</p>
+  <h2>5a. AI Features</h2>
+  <p>Some optional features use OpenAI to generate entertainment content from text you enter. AI output is fictional entertainment, may be inaccurate, and is shown to you for review before it is published. See the <a href="/privacy#ai">Privacy Policy</a>.</p>
+  <h2>5b. Account Deletion</h2>
+  <p>You can delete your account at any time from My ATM or at <a href="/account/delete">atmwithnopin.com/account/delete</a>.</p>
   <h2>6. Disclaimer</h2>
   <p>ATMNOPIN™ is a poker entertainment and community platform. Nothing on this site constitutes gambling advice, financial advice, or legal advice. All poker content is for entertainment purposes only.</p>
   <h2>7. Limitation of Liability</h2>
@@ -7112,22 +7510,30 @@ function renderPrivacyPage() {
 <div class="legal-hero">
   <p class="eyebrow">&#x2756; ATMNOPIN&#x2122; Legal</p>
   <h1 class="legal-h1">Privacy Policy</h1>
-  <p style="font-size:.68rem;color:#555;margin-top:.4rem;">Version 1.0 &nbsp;&middot;&nbsp; Last updated: July 2026</p>
+  <p style="font-size:.68rem;color:var(--gray);margin-top:.4rem;">Version 1.1 &nbsp;&middot;&nbsp; Last updated: December 2026</p>
 </div>
 <div class="legal-body">
   <div class="legal-todo">&#x26A0; TODO: This policy is placeholder text and must be reviewed and finalized by qualified legal counsel before production use.</div>
+  <p>This policy covers atmwithnopin.com and the ATM with No PIN apps for iOS and Android (the &ldquo;apps&rdquo;), operated by Sunfish Technologies LLC.</p>
   <h2>What We Collect</h2>
-  <p>When you post on The Rail or submit a community profile, we collect: your name, email address, IP address, browser/device information, and the content you submit. We also log consent events tied to your email and IP for compliance purposes.</p>
+  <p><strong>ATM account:</strong> your email address (for sign-in codes), @username, display name, avatar choice, sign-in sessions, and the date you confirmed you are 21+ and accepted our Terms.</p>
+  <p><strong>Content you create:</strong> Poker Profiles (including photos you upload), Fish Tank posts, replies and likes, The Rail posts, and reports and blocks you make.</p>
+  <p><strong>Consent records:</strong> when you accept a checkbox we record your email, IP address, approximate location derived from it, browser/device, the page and the time.</p>
+  <p><strong>Website analytics (website only):</strong> when you browse atmwithnopin.com in a web browser we log the page, referrer, browser/device and IP address, and look up an approximate location (city, region, country and approximate coordinates) from the IP address using IP-geolocation services. <strong>The apps do not run these analytics</strong> and contain no advertising or third-party tracking SDKs.</p>
   <h2>How We Use It</h2>
-  <p>We use your information to display your posts, moderate content, prevent abuse, and improve the site. Your email is never published. We do not sell your data.</p>
+  <p>To run your account, show your content, moderate the community, prevent abuse, and improve the site. Your email is never published. We do not sell your data, use it for advertising, or track you across other companies&rsquo; apps and websites.</p>
+  <h2 id="ai">AI Features (OpenAI)</h2>
+  <p>Optional AI features (Poker Profile generation, Poker Wildlife alter ego, AI personality, story rewrites and The Rail &ldquo;Rewrite with ATM AI&rdquo;) send the text you enter for that feature to OpenAI, a third-party AI provider, only when you tap the button for it. We do not send your email address. OpenAI processes it to return the generated text under its API terms.</p>
+  <h2>Service Providers</h2>
+  <p>We share data only with providers that run the service for us: Railway (hosting and database), Resend (sign-in emails), OpenAI (AI features, as above), Cloudinary (image hosting), Google Firebase (the website chat room and website analytics only) and IP-geolocation providers (website analytics and consent records).</p>
+  <h2>Cookies and Local Storage</h2>
+  <p>We use an essential sign-in cookie (atm_session) and, for administrators, an admin session cookie. Your light/dark theme choice and similar preferences are kept in your browser&rsquo;s local storage. No advertising cookies are used.</p>
   <h2>Consent Logs</h2>
-  <p>Every checkbox you accept on ATMNOPIN™ creates a permanent consent record including your email, IP address, timestamp, and the specific version of the terms you agreed to. These records are retained indefinitely as a legal compliance requirement.</p>
-  <h2>Cookies</h2>
-  <p>We use a session cookie for admin authentication. We may use analytics cookies in the future. No third-party advertising cookies are used.</p>
-  <h2>Firebase</h2>
-  <p>Our chat and visitor tracking features use Firebase (Google). See Google&rsquo;s privacy policy for how Firebase handles data.</p>
-  <h2>Your Rights</h2>
-  <p>You may request deletion of your post or profile at any time by emailing <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a>. Note that consent log records cannot be deleted as they serve a legal compliance function.</p>
+  <p>Consent records are retained as a legal compliance requirement, including after account deletion.</p>
+  <h2>Deleting Your Account and Data</h2>
+  <p>Delete your account any time from My ATM &rarr; Delete my account, or at <a href="/account/delete">atmwithnopin.com/account/delete</a>. This permanently deletes your account, Poker Profile, Fish Tank posts, replies and likes, blocks, the reports you filed and your sessions. We keep consent records (above) and anonymous Rail posts (not linked to accounts). Photos you uploaded may remain on our image host until removed; email us and we will remove them. You can also email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> to request deletion of a Rail post or any other data.</p>
+  <h2>Age</h2>
+  <p>ATMNOPIN™ is for adults 21 and older and is not directed to children. We do not knowingly collect data from anyone under 21.</p>
   <h2>Contact</h2>
   <p><a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a></p>
 </div>
@@ -7767,6 +8173,7 @@ function renderChroniclePage(chronicle, allChronicles) {
           <p class="meta">Share this story</p>
           <div class="share-btns">
             <a class="share-btn" href="https://twitter.com/intent/tweet?text=${encodeURIComponent(chronicle.title + ' — ATMNOPIN™ Chronicles')}&url=${encodeURIComponent('https://atmwithnopin.com/chronicles/' + chronicle.slug)}" target="_blank" rel="noopener">𝕏 Share</a>
+            ${renderNativeShareButton('https://atmwithnopin.com/chronicles/' + chronicle.slug, chronicle.title + ' — ATMNOPIN™ Chronicles')}
             <button class="share-btn" onclick="navigator.clipboard.writeText('https://atmwithnopin.com/chronicles/${escapeHtml(chronicle.slug)}').then(function(){this.textContent='Copied!';var b=this;setTimeout(function(){b.textContent='Copy Link';},2000);}.bind(this))">Copy Link</button>
           </div>
         </div>
@@ -7990,6 +8397,7 @@ function renderSpeciesPage(species, allSpecies, opts = {}) {
           <p class="meta">Share this species</p>
           <div class="pw-share-btns">
             <a class="pw-share-btn" href="https://twitter.com/intent/tweet?text=${encodeURIComponent(species.name + ' — Poker Wildlife | ATMwithNoPIN')}&url=${encodeURIComponent(shareUrl)}" target="_blank" rel="noopener">𝕏 Share</a>
+            ${renderNativeShareButton(shareUrl, species.name + ' — Poker Wildlife | ATMwithNoPIN', 'pw-share-btn')}
             <button class="pw-share-btn" onclick="navigator.clipboard.writeText('${shareUrl}').then(function(){var b=this;this.textContent='Copied!';setTimeout(function(){b.textContent='Copy Link';},2000);}.bind(this))">Copy Link</button>
           </div>
         </div>
@@ -8902,6 +9310,7 @@ function renderProfileSetupPage(profile) {
             <button class="ps-save-btn" id="aiGenBtn" onclick="psGenerateAI(this)">${aiP ? 'Regenerate Personality' : 'Generate My AI Poker Personality ✨'}</button>
             <span class="ps-saved-msg" id="aiGenMsg"></span>
           </div>
+          ${AI_PROVIDER_DISCLOSURE_HTML}
           <p class="small" style="color:#555;margin-top:.5rem;">Limited to 5 generations per day.</p>`}
         </div>
       </div>
@@ -8935,6 +9344,7 @@ function renderProfileSetupPage(profile) {
               <button type="button" class="ps-save-btn" id="chronicleBtn" onclick="psSubmitChronicle(this)">Generate AI Rewrites ✨</button>
               <span class="ps-saved-msg" id="chronicleMsg"></span>
             </div>
+            ${AI_PROVIDER_DISCLOSURE_HTML}
           </form>
           <div id="rewriteResults" style="display:none;margin-top:1rem;"></div>`}
         </div>
@@ -8987,6 +9397,7 @@ function renderProfileSetupPage(profile) {
                 + '<button class="ps-save-btn" id="aiGenBtn" onclick="psGenerateAI(this)">Generate My AI Poker Personality ✨</button>'
                 + '<span class="ps-saved-msg" id="aiGenMsg"></span>'
                 + '</div>'
+                + ${inlineScriptJson(AI_PROVIDER_DISCLOSURE_HTML)}
                 + '<p class="small" style="color:#555;margin-top:.5rem;">Limited to 5 generations per day.</p>'
               );
             }
@@ -9529,8 +9940,10 @@ function renderPlayerProfilePage(player, allPlayers) {
           <p class="meta">Share this profile</p>
           <div class="share-btns">
             <a class="share-btn" href="https://twitter.com/intent/tweet?text=${encodeURIComponent((player.nickname || player.name) + ' on ATMNOPIN™')}&url=${encodeURIComponent(shareUrl)}" target="_blank" rel="noopener">𝕏 Share</a>
+            ${renderNativeShareButton(shareUrl, (player.nickname || player.name) + ' on ATMNOPIN™')}
             <button class="share-btn" onclick="navigator.clipboard.writeText('${escapeHtml(shareUrl)}').then(function(){this.textContent='Copied!';var b=this;setTimeout(function(){b.textContent='Copy Link';},2000);}.bind(this))">Copy Link</button>
           </div>
+          <p style="margin-top:.6rem;"><button type="button" class="atm-safety-link" data-report-url="/api/community/profiles/${escapeHtml(player.slug)}/report">Report this profile</button></p>
         </div>` : ''}
       </article>
       ${others.length ? `<aside class="card">
@@ -9543,7 +9956,8 @@ function renderPlayerProfilePage(player, allPlayers) {
         </div>
         <div style="margin-top:1rem;"><a href="/community-wall" style="font-size:.78rem;text-transform:uppercase;letter-spacing:.12em;">View All Players →</a></div>
       </aside>` : ''}
-    </section>`);
+    </section>
+    ${renderSafetyWidget(`/login?next=${encodeURIComponent('/players/' + player.slug)}`)}`);
 }
 
 function renderAIProfileGeneratorPage(error) {
@@ -10180,6 +10594,8 @@ async function requireVerifiedUserJson(req, res) {
   return user;
 }
 
+const ACCOUNT_TERMS_VERSION = '2026-12';
+
 const AUTH_PAGE_HEAD = `<meta name="robots" content="noindex" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Mono:wght@400;500&family=DM+Serif+Display&display=swap" rel="stylesheet" />
@@ -10198,6 +10614,13 @@ const AUTH_PAGE_HEAD = `<meta name="robots" content="noindex" />
     .atm-btn:hover { filter: brightness(1.12); text-decoration: none; }
     .atm-btn[disabled] { opacity: .55; cursor: wait; }
     .atm-btn-ghost { background: transparent; color: var(--offwhite); border: 1px solid var(--green-dim); margin-top: .6rem; }
+    .atm-btn-danger { background: transparent; color: var(--gold); border: 1px solid var(--gold); }
+    .atm-terms { display: flex; gap: .6rem; align-items: flex-start; font-size: .78rem; color: var(--offwhite); margin: .2rem 0 1rem; text-transform: none; letter-spacing: 0; }
+    .atm-terms input { width: auto; margin-top: .2rem; accent-color: var(--green); flex-shrink: 0; }
+    .atm-blocked { list-style: none; padding: 0; margin: 0; }
+    .atm-blocked li { display: flex; justify-content: space-between; align-items: center; gap: .6rem; padding: .35rem 0; border-bottom: 1px solid var(--border); font-size: .82rem; }
+    .atm-del-list { margin: .4rem 0 .9rem 1.1rem; font-size: .8rem; color: var(--offwhite); }
+    .atm-del-list li { margin: .2rem 0; }
     .atm-link-btn { background: none; border: 0; color: var(--green); font: inherit; font-size: .75rem; text-decoration: underline; cursor: pointer; padding: .2rem 0; letter-spacing: 0; text-transform: none; }
     .atm-link-btn[disabled] { color: var(--gray); cursor: default; text-decoration: none; }
     .atm-status { min-height: 1.3em; font-size: .8rem; margin-top: .8rem; color: var(--gold); }
@@ -10412,6 +10835,7 @@ function renderAccountSetupPage(next) {
         <p class="muted" id="usernameHelp" style="margin-top:-.6rem;">3–24 characters: letters, numbers or underscore. It can't be changed later.</p>
         <label for="displayName">Display name</label>
         <input id="displayName" name="display_name" type="text" autocomplete="nickname" maxlength="50" required />
+        <label class="atm-terms"><input type="checkbox" id="acceptTerms" required /><span>I'm 21 or older and I agree to the <a href="/terms" target="_blank" rel="noopener">Terms of Service</a>, <a href="/community-guidelines" target="_blank" rel="noopener">Community Guidelines</a> (zero tolerance for abusive content or users) and <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span></label>
         <button class="atm-btn" type="submit" id="identityBtn">CREATE MY ATM IDENTITY</button>
       </form>
     </div>
@@ -10464,11 +10888,13 @@ function renderAccountSetupPage(next) {
     document.getElementById('identityForm').addEventListener('submit', function (e) {
       e.preventDefault();
       var btn = document.getElementById('identityBtn');
+      if (!document.getElementById('acceptTerms').checked) { atmSay('Please confirm you are 21 or older and agree to the Terms and Community Guidelines.'); return; }
       btn.disabled = true;
       atmSay('Creating your identity…');
       atmPost('/api/account/username', {
         username: document.getElementById('username').value,
-        display_name: document.getElementById('displayName').value
+        display_name: document.getElementById('displayName').value,
+        accept_terms: true
       }).then(function (res) {
         if (!res.ok) { btn.disabled = false; atmSay(res.data.error || 'Could not save your username.'); return; }
         return fetch('/api/account/profile-candidates', { credentials: 'same-origin' }).then(function (r) { return r.json(); }).then(function (d) {
@@ -10511,7 +10937,60 @@ function renderAccountAvatarSection(avatarState, wildlife) {
       </div>`;
 }
 
-function renderAccountPage(user, linkedProfile, candidates, avatarState = null, wildlife = []) {
+function renderAccountDeletePage(user) {
+  const what = `<ul class="atm-del-list">
+        <li>Your ATM account, @username, display name, email address and avatar choice</li>
+        <li>Your Poker Profile (it leaves the Community Wall and your /players page)</li>
+        <li>Your Fish Tank posts, replies and likes</li>
+        <li>Your blocks and the reports you filed, and every signed-in session</li>
+      </ul>
+      <p class="muted">We keep consent records (legal compliance) and anonymous posts on The Rail (not linked to accounts). Photos you uploaded may remain on our image host until removed: email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> and we will remove them.</p>`;
+  const body = user ? `
+      <p>Signed in as <strong>@${escapeHtml(user.username || '')}</strong> <span class="muted">${escapeHtml(user.email)}</span></p>
+      <p>Deleting your account is permanent and cannot be undone. This removes:</p>
+      ${what}
+      <form id="deleteForm" novalidate>
+        <label for="deleteConfirm">Type DELETE to confirm</label>
+        <input id="deleteConfirm" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="10" />
+        <button class="atm-btn atm-btn-danger" type="submit" id="deleteBtn">PERMANENTLY DELETE MY ACCOUNT</button>
+      </form>
+      <a class="atm-btn atm-btn-ghost" href="/account">CANCEL</a>` : `
+      <p>You can delete your ATM account and its data at any time.</p>
+      <p><strong>In the app or on the web:</strong> sign in, open <strong>My ATM</strong>, then choose <strong>Delete my account</strong>.</p>
+      ${what}
+      <a class="atm-btn" href="/login?next=/account/delete">SIGN IN TO DELETE MY ACCOUNT</a>
+      <p class="muted">Can't sign in? Email <a href="mailto:hello@atmwithnopin.com?subject=Account%20deletion%20request">hello@atmwithnopin.com</a> from your account email address and we'll delete it within 30 days.</p>`;
+  return renderLayout('Delete your account | ATMwithNoPIN', `
+  <section class="atm-auth">
+    <div class="atm-auth-card">
+      <p class="eyebrow">ATM Account</p>
+      <h1>DELETE YOUR ACCOUNT</h1>
+      ${body}
+    </div>
+    <p class="atm-status" id="authStatus" role="status" aria-live="polite"></p>
+  </section>
+  ${AUTH_CLIENT_SCRIPT}
+  ${user ? `<script>
+  (function () {
+    var form = document.getElementById('deleteForm');
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var v = document.getElementById('deleteConfirm').value.trim();
+      if (v !== 'DELETE') { atmSay('Type DELETE to confirm.'); return; }
+      var btn = document.getElementById('deleteBtn');
+      btn.disabled = true;
+      atmSay('Deleting your account…');
+      atmPost('/api/account/delete', { confirm: 'DELETE' }).then(function (res) {
+        if (!res.ok) { btn.disabled = false; atmSay(res.data.error || 'Could not delete your account.'); return; }
+        form.parentNode.innerHTML = '<h1>ACCOUNT DELETED</h1><p>Your ATM account and its data have been deleted. Thanks for being part of the table.</p><a class="atm-btn" href="/">BACK TO HOME</a>';
+        atmSay('');
+      }).catch(function () { btn.disabled = false; atmSay('Network error. Please try again.'); });
+    });
+  })();
+  </script>` : ''}`, AUTH_PAGE_HEAD);
+}
+
+function renderAccountPage(user, linkedProfile, candidates, avatarState = null, wildlife = [], blocked = []) {
   let profileBlock;
   if (linkedProfile) {
     const nick = linkedProfile.nickname ? ` <span class="muted">“${escapeHtml(linkedProfile.nickname)}”</span>` : '';
@@ -10556,11 +11035,19 @@ function renderAccountPage(user, linkedProfile, candidates, avatarState = null, 
         <a class="atm-btn" href="/community">GO TO THE FISH TANK</a>
       </div>
       <div class="atm-section">
+        <h2>BLOCKED ACCOUNTS</h2>
+        ${blocked.length
+          ? `<ul class="atm-blocked">${blocked.map((b) => `<li><span>@${escapeHtml(b.username)}${b.display_name ? ` <span class="muted">${escapeHtml(b.display_name)}</span>` : ''}</span><button type="button" class="atm-safety-link" data-unblock-user="${escapeHtml(b.username)}">Unblock</button></li>`).join('')}</ul>`
+          : '<p class="muted">You haven\'t blocked anyone. Use the ⋯ menu on a Fish Tank post to report or block an account.</p>'}
+      </div>
+      <div class="atm-section">
         <button class="atm-btn atm-btn-ghost" type="button" id="logoutBtn">LOG OUT</button>
+        <p class="muted" style="margin-top:.8rem;"><a href="/account/delete">Delete my account</a> · <a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms</a></p>
       </div>
     </div>
     <p class="atm-status" id="authStatus" role="status" aria-live="polite"></p>
   </section>
+  ${renderSafetyWidget('/login?next=/account')}
   ${AUTH_CLIENT_SCRIPT}
   <script>
   (function () {
@@ -10927,7 +11414,7 @@ function renderAIFirstProfilePage(species) {
         <label for="aipClue">Give AI one thing to work with <span class="muted">(optional)</span></label>
         <textarea id="aipClue" name="player_clue" maxlength="500" placeholder="I bluff too much, hate folding and somehow always blame the river..."></textarea>
         <p class="hint">A habit, story, strength, weakness, bad beat, accomplishment — anything.</p>
-        <label class="aip-consent"><input type="checkbox" id="aipConsent" name="permission" /><span>I understand AI will create an entertaining poker profile from the information I provide. I can review it before anything is published.</span></label>
+        <label class="aip-consent"><input type="checkbox" id="aipConsent" name="permission" /><span>I agree that the details I enter here (nickname, game, style and clue) are sent to OpenAI, a third-party AI service, to create an entertaining poker profile. My email is not shared. I can review the result before anything is published. <a href="/privacy#ai" target="_blank" rel="noopener">Privacy Policy</a></span></label>
         <p class="muted">Nothing goes public until you save it.</p>
         <button class="atm-btn" type="submit" id="generateBtn">✨ CREATE MY POKER PROFILE</button>
       </form>
@@ -11083,7 +11570,8 @@ function renderAIFirstProfilePage(species) {
 // Returns true when the request was handled.
 async function handleAuthRoutes(req, res, pathname) {
   const isAuthPath = pathname.startsWith('/api/auth/') || pathname.startsWith('/api/account/')
-    || pathname === '/login' || pathname === '/account' || pathname === '/account/setup' || pathname === '/account/profile' || pathname === '/account/profile-photo';
+    || pathname === '/login' || pathname === '/account' || pathname === '/account/setup' || pathname === '/account/profile' || pathname === '/account/profile-photo'
+    || pathname === '/account/delete';
   if (!isAuthPath) return false;
   const method = req.method;
 
@@ -11225,11 +11713,20 @@ async function handleAuthRoutes(req, res, pathname) {
       sendAuthJson(res, 400, { error: 'Display name must be 1–50 characters.' });
       return true;
     }
+    // Age (21+) + Terms / Community Guidelines acceptance (App Store 1.2 EULA).
+    if (body.accept_terms !== true) {
+      sendAuthJson(res, 400, { error: 'Please confirm you are 21 or older and agree to the Terms and Community Guidelines.', code: 'terms_required' });
+      return true;
+    }
     try {
       if (!(await setUserUsernameOnce(user.id, username, displayName))) {
         sendAuthJson(res, 409, { error: 'Your @username is already set. Username changes are not available yet.' });
         return true;
       }
+      logConsent([{ accepted: true, consentType: 'account_terms_age21', consentVersion: ACCOUNT_TERMS_VERSION }], {
+        ipAddress: getAuthClientIp(req), emailAddress: user.email, userAgent: String(req.headers['user-agent'] || '').slice(0, 300),
+        pageUrl: '/account/setup', sourceFeature: 'account_setup',
+      }).catch(() => console.error('[auth] terms consent log failed'));
       sendAuthJson(res, 200, { ok: true, username });
     } catch (err) {
       if (err.code === 'USERNAME_TAKEN') { sendAuthJson(res, 409, { error: 'That @username is taken. Try another.' }); return true; }
@@ -11436,6 +11933,24 @@ async function handleAuthRoutes(req, res, pathname) {
     return true;
   }
 
+  if (pathname === '/api/account/delete' && method === 'POST') {
+    const ip = getAuthClientIp(req);
+    if (!authRateAllowed('account_delete_ip', ip)) { sendAuthJson(res, 429, { error: 'Too many attempts. Please wait and try again.' }); return true; }
+    authRateRecord('account_delete_ip', ip);
+    const user = await requireVerifiedUserJson(req, res);
+    if (!user) return true;
+    const body = await readAuthJsonBody(req);
+    if (!body || body.confirm !== 'DELETE') { sendAuthJson(res, 400, { error: 'Type DELETE to confirm.' }); return true; }
+    try {
+      await deleteUserAccount(user.id);
+      sendAuthJson(res, 200, { ok: true }, { 'Set-Cookie': buildUserSessionLogoutCookie() });
+    } catch (err) {
+      console.error('[auth] account delete failed:', err && err.code ? err.code : 'error');
+      sendAuthJson(res, 500, { error: 'Could not delete your account. Please try again or email hello@atmwithnopin.com.' });
+    }
+    return true;
+  }
+
   if (method !== 'GET' && method !== 'HEAD') return false;
 
   if (pathname === '/login') {
@@ -11476,9 +11991,22 @@ async function handleAuthRoutes(req, res, pathname) {
     } catch (err) {
       console.error('[auth] account avatar lookup failed:', err && err.code ? err.code : 'error');
     }
-    sendAuthHtml(res, renderAccountPage(user, linkedProfile, candidates, avatarState, wildlife));
+    let blocked = [];
+    try { blocked = await listBlockedUsers(user.id); } catch (err) {
+      console.error('[auth] blocked list failed:', err && err.code ? err.code : 'error');
+    }
+    sendAuthHtml(res, renderAccountPage(user, linkedProfile, candidates, avatarState, wildlife, blocked));
     return true;
   }
+
+  // Account deletion (App Store 5.1.1(v), Google Play). The page is public so
+  // the store listings can link to it; deleting needs the signed-in session.
+  if (pathname === '/account/delete' && method === 'GET') {
+    const user = await getCurrentUser(req);
+    sendAuthHtml(res, renderAccountDeletePage(user && user.email_verified_at ? user : null));
+    return true;
+  }
+
 
   // Hands the signed-in owner to their linked profile's existing setup page
   // (profile editing + photo uploader). The edit_token is resolved server-side
@@ -11719,6 +12247,129 @@ function communityClientScript(loginUrl) {
 </script>`;
 }
 
+// ⋯ menu with Report (and Block for other people's content). Hidden for the
+// viewer's own content. Works signed out too: the widget sends them to sign in.
+function renderCommunitySafetyMenu({ reportUrl, username, viewerUsername, label }) {
+  const own = viewerUsername && username && String(viewerUsername).toLowerCase() === String(username).toLowerCase();
+  if (own) return '';
+  const u = escapeHtml(username || '');
+  return `<details class="cm-menu"><summary aria-label="More options for this ${escapeHtml(label)}">⋯</summary><div class="cm-menu-list">
+      <button type="button" data-report-url="${escapeHtml(reportUrl)}"${username ? ` data-report-user="${u}"` : ''}>Report ${escapeHtml(label)}</button>
+      ${username ? `<button type="button" data-block-user="${u}">Block @${u}</button>` : ''}
+    </div></details>`;
+}
+
+// Report dialog + block/unblock handlers (Fish Tank pages, player profiles,
+// My ATM). Plain JS, no dependencies; 401 → sign in, 403 → finish setup.
+const SAFETY_WIDGET_CSS = `<style>
+  .cm-menu { position: relative; display: inline-block; }
+  .cm-menu > summary { list-style: none; cursor: pointer; color: var(--gray); padding: .2rem .45rem; font-size: 1rem; line-height: 1; border: 1px solid transparent; }
+  .cm-menu > summary::-webkit-details-marker { display: none; }
+  .cm-menu[open] > summary, .cm-menu > summary:focus-visible { border-color: var(--green-dim); color: var(--offwhite); outline: none; }
+  .cm-menu-list { position: absolute; right: 0; bottom: calc(100% + .3rem); z-index: 40; min-width: 11rem; display: flex; flex-direction: column; background: var(--page-bg, var(--black)); border: 1px solid var(--green-dim); }
+  .cm-menu-list button, .atm-safety-link { background: none; border: 0; border-radius: 0; color: var(--offwhite); font: inherit; font-size: .75rem; letter-spacing: .04em; text-transform: none; text-align: left; padding: .6rem .8rem; cursor: pointer; }
+  .cm-menu-list button:hover, .cm-menu-list button:focus-visible { background: rgba(0,200,83,.08); outline: none; }
+  .atm-safety-link { padding: .3rem 0; color: var(--gray); text-decoration: underline; }
+  dialog.atm-report { max-width: 26rem; width: calc(100% - 2rem); background: var(--page-bg, var(--black)); color: var(--offwhite); border: 1px solid var(--green-dim); padding: 1.1rem; }
+  dialog.atm-report::backdrop { background: rgba(0,0,0,.7); }
+  dialog.atm-report h2 { font-family: 'Bebas Neue', sans-serif; font-weight: 400; font-size: 1.5rem; letter-spacing: .05em; margin: 0 0 .5rem; color: var(--offwhite); }
+  dialog.atm-report label { display: flex; gap: .5rem; align-items: center; text-transform: none; letter-spacing: 0; font-size: .82rem; color: var(--offwhite); margin: .3rem 0; }
+  dialog.atm-report label input { width: auto; }
+  dialog.atm-report #atmReportDetails { width: 100%; margin-top: .3rem; font-size: .9rem; }
+  dialog.atm-report .atm-report-row { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .8rem; }
+  dialog.atm-report .atm-report-row button { flex: 1 1 auto; border-radius: 0; font-size: .75rem; padding: .6rem .8rem; }
+  dialog.atm-report .atm-report-msg { font-size: .78rem; color: var(--gold); min-height: 1.1em; margin-top: .5rem; }
+  dialog.atm-report p.atm-report-note { font-size: .7rem; color: var(--gray); margin-top: .4rem; }
+</style>`;
+
+function renderSafetyWidget(loginUrl) {
+  const reasons = Object.entries(CONTENT_REPORT_REASONS)
+    .map(([k, v], i) => `<label><input type="radio" name="reason" value="${k}"${i === 0 ? ' required' : ''} /> ${escapeHtml(v)}</label>`).join('');
+  return `${SAFETY_WIDGET_CSS}
+  <dialog class="atm-report" id="atmReportDlg" aria-labelledby="atmReportTitle">
+    <form method="dialog" id="atmReportForm">
+      <h2 id="atmReportTitle">Report content</h2>
+      <p class="atm-report-note">Why are you reporting this? Reports are confidential and reviewed by our moderators within 24 hours.</p>
+      <fieldset style="border:0;padding:0;margin:.4rem 0 0;">${reasons}</fieldset>
+      <label for="atmReportDetails" style="display:block;margin-top:.6rem;">Details (optional)</label>
+      <input id="atmReportDetails" type="text" maxlength="${CONTENT_REPORT_DETAILS_MAX}" autocomplete="off" />
+      <p class="atm-report-msg" id="atmReportMsg" role="status"></p>
+      <div class="atm-report-row">
+        <button type="button" class="secondary" id="atmReportCancel">Cancel</button>
+        <button type="submit" id="atmReportSend">Send report</button>
+        <button type="button" id="atmReportBlock" hidden></button>
+      </div>
+    </form>
+  </dialog>
+  <script>
+  (function () {
+    var loginUrl = ${inlineScriptJson(loginUrl)};
+    var dlg = document.getElementById('atmReportDlg');
+    var form = document.getElementById('atmReportForm');
+    var msg = document.getElementById('atmReportMsg');
+    var sendBtn = document.getElementById('atmReportSend');
+    var blockBtn = document.getElementById('atmReportBlock');
+    var current = null;
+    function post(url, body) {
+      return fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { return { status: r.status, ok: r.ok, data: d || {} }; }); });
+    }
+    function authRedirect(res) {
+      if (res.status === 401) { window.location.href = loginUrl; return true; }
+      if (res.status === 403 && res.data.setup_url) { window.location.href = res.data.setup_url; return true; }
+      return false;
+    }
+    function openDlg() { if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', ''); }
+    function closeDlg() { if (dlg.close) dlg.close(); else dlg.removeAttribute('open'); }
+    function block(username, done) {
+      if (!window.confirm('Block @' + username + '? You won\u2019t see their Fish Tank posts or replies. You can unblock them from My ATM.')) return;
+      post('/api/community/users/' + encodeURIComponent(username) + '/block').then(function (res) {
+        if (!res.ok) { if (!authRedirect(res)) window.alert(res.data.error || 'Could not block this account.'); return; }
+        if (done) done(); else window.location.reload();
+      }).catch(function () { window.alert('Network error. Please try again.'); });
+    }
+    document.addEventListener('click', function (e) {
+      var t = e.target.closest ? e.target : null;
+      if (!t) return;
+      var r = t.closest('[data-report-url]');
+      if (r) {
+        e.preventDefault();
+        var menu = r.closest('details'); if (menu) menu.open = false;
+        current = { url: r.getAttribute('data-report-url'), user: r.getAttribute('data-report-user') || '' };
+        form.reset(); msg.textContent = ''; sendBtn.hidden = false; sendBtn.disabled = false; blockBtn.hidden = true;
+        openDlg();
+        return;
+      }
+      var b = t.closest('[data-block-user]');
+      if (b) { e.preventDefault(); var m2 = b.closest('details'); if (m2) m2.open = false; block(b.getAttribute('data-block-user')); return; }
+      var u = t.closest('[data-unblock-user]');
+      if (u) {
+        e.preventDefault();
+        post('/api/community/users/' + encodeURIComponent(u.getAttribute('data-unblock-user')) + '/unblock').then(function (res) {
+          if (!res.ok) { if (!authRedirect(res)) window.alert(res.data.error || 'Could not unblock.'); return; }
+          window.location.reload();
+        });
+      }
+    });
+    document.getElementById('atmReportCancel').addEventListener('click', closeDlg);
+    blockBtn.addEventListener('click', function () { if (current && current.user) block(current.user); });
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (!current) return;
+      var picked = form.querySelector('input[name=reason]:checked');
+      if (!picked) { msg.textContent = 'Pick a reason.'; return; }
+      sendBtn.disabled = true; msg.textContent = 'Sending…';
+      post(current.url, { reason: picked.value, details: document.getElementById('atmReportDetails').value }).then(function (res) {
+        if (!res.ok) { sendBtn.disabled = false; if (authRedirect(res)) return; msg.textContent = res.data.error || 'Could not send your report.'; return; }
+        msg.textContent = res.data.already_reported ? 'You already reported this. Our moderators will review it.' : (res.data.message || 'Thanks for your report.');
+        sendBtn.hidden = true;
+        if (current.user) { blockBtn.textContent = 'Also block @' + current.user; blockBtn.hidden = false; }
+      }).catch(function () { sendBtn.disabled = false; msg.textContent = 'Network error. Please try again.'; });
+    });
+  })();
+  </script>`;
+}
+
 function renderCommunityAuthor(author) {
   const handle = `@${author.username}`;
   const showName = author.display_name && author.display_name.trim().toLowerCase() !== String(author.username).toLowerCase();
@@ -11741,7 +12392,7 @@ function renderCommunityTime(iso, href) {
   return href ? `<a class="cm-time" href="${escapeHtml(href)}">· ${t}</a>` : `<span class="cm-time">· ${t}</span>`;
 }
 
-function renderCommunityPostCard(post, { detail = false } = {}) {
+function renderCommunityPostCard(post, { detail = false, viewerUsername = '' } = {}) {
   const url = `/community/post/${post.id}`;
   return `<article class="cm-post cm-with-av">
     ${renderCommunityAvatar(post.author)}
@@ -11752,6 +12403,8 @@ function renderCommunityPostCard(post, { detail = false } = {}) {
       <a class="cm-chan" href="/community?channel=${encodeURIComponent(post.channel.slug)}">${escapeHtml(post.channel.name)}</a>
       <button type="button" class="cm-like${post.liked_by_me ? ' is-liked' : ''}" data-like="${post.id}" aria-pressed="${post.liked_by_me ? 'true' : 'false'}" aria-label="Like"><span data-like-icon>${post.liked_by_me ? '♥' : '♡'}</span> <span data-like-count>${post.like_count}</span></button>
       <a class="cm-replies" href="${url}#replies" aria-label="Replies">💬 ${post.reply_count}</a>
+      ${detail ? renderNativeShareButton(url, `@${post.author.username} on The Fish Tank`, 'cm-like cm-share') : ''}
+      ${renderCommunitySafetyMenu({ reportUrl: `/api/community/posts/${post.id}/report`, username: post.author.username, viewerUsername, label: 'post' })}
     </footer>
     </div>
   </article>`;
@@ -11807,10 +12460,10 @@ function renderCommunityPage({ channels, activeChannel, posts, viewer, viewerIde
         <button type="submit" class="cm-btn">Post</button>
       </div>
       <p class="cm-status" data-cm-status role="status"></p>
-      <p class="cm-note">Posting as ${escapeHtml('@' + viewer.username)} · <a href="/community-guidelines">Community Guidelines</a></p>
+      <p class="cm-note">Posting as ${escapeHtml('@' + viewer.username)}. By posting you agree to the <a href="/community-guidelines">Community Guidelines</a>: zero tolerance for abuse.</p>
     </form>` : renderCommunityInvite(state, next);
   const feed = posts.length
-    ? posts.map((p) => renderCommunityPostCard(p)).join('')
+    ? posts.map((p) => renderCommunityPostCard(p, { viewerUsername: viewer && viewer.username })).join('')
     : `<p class="cm-empty">No posts${activeChannel ? ` in ${escapeHtml(activeChannel.name)}` : ''} yet. Start the conversation.</p>`;
   const title = activeChannel ? `${activeChannel.name} | The Fish Tank | ATMwithNoPIN` : 'The Fish Tank — Poker Table Talk | ATMwithNoPIN';
   const head = `<meta name="description" content="Join The Fish Tank, the ATMwithNoPIN poker community for table talk, cash games, tournaments, hand discussions and Poker Wildlife." />
@@ -11825,7 +12478,8 @@ function renderCommunityPage({ channels, activeChannel, posts, viewer, viewerIde
     <div class="cm-feed">${feed}</div>
     <p class="cm-foot">Newest first. Be decent: <a href="/community-guidelines">Community Guidelines</a> · Looking for players? <a href="/community-wall">Community Wall</a></p>
   </section>
-  ${communityClientScript(`/login?next=${encodeURIComponent(next)}`)}`, head);
+  ${communityClientScript(`/login?next=${encodeURIComponent(next)}`)}
+  ${renderSafetyWidget(`/login?next=${encodeURIComponent(next)}`)}`, head);
 }
 
 function renderCommunityPostPage({ post, replies, viewer }) {
@@ -11847,6 +12501,7 @@ function renderCommunityPostPage({ post, replies, viewer }) {
         <div class="cm-main">
         <header class="cm-post-head">${renderCommunityAuthor(r.author)}${renderCommunityTime(r.created_at, '')}</header>
         <p class="cm-body">${escapeHtml(r.body)}</p>
+        <footer class="cm-actions"><span class="cm-chan"></span>${renderCommunitySafetyMenu({ reportUrl: `/api/community/replies/${r.id}/report`, username: r.author.username, viewerUsername: viewer && viewer.username, label: 'reply' })}</footer>
         </div>
       </article>`).join('')
     : '<p class="cm-empty">No replies yet.</p>';
@@ -11857,13 +12512,14 @@ function renderCommunityPostPage({ post, replies, viewer }) {
   <section class="cm cm-detail">
     <a class="cm-back" href="/community?channel=${encodeURIComponent(post.channel.slug)}">← ${escapeHtml(post.channel.name)}</a>
     <h1 class="cm-sr">Post by ${escapeHtml('@' + post.author.username)}</h1>
-    ${renderCommunityPostCard(post, { detail: true })}
+    ${renderCommunityPostCard(post, { detail: true, viewerUsername: viewer && viewer.username })}
     <h2 class="cm-replies-head" id="replies">Replies</h2>
     ${composer}
     <div class="cm-feed">${replyList}</div>
     <p class="cm-foot"><a href="/community">← All Fish Tank posts</a> · <a href="/community-guidelines">Community Guidelines</a></p>
   </section>
-  ${communityClientScript(`/login?next=${encodeURIComponent(next)}`)}`, head);
+  ${communityClientScript(`/login?next=${encodeURIComponent(next)}`)}
+  ${renderSafetyWidget(`/login?next=${encodeURIComponent(next)}`)}`, head);
 }
 
 function renderCommunityNotFoundPage() {
@@ -11930,7 +12586,7 @@ async function handleCommunityRoutes(req, res, pathname) {
       const viewer = await getCurrentUser(req);
       const post = await loadCommunityPost(postMatch[1], viewer ? viewer.id : '');
       if (!post) { sendAuthJson(res, 404, { error: 'Post not found.' }); return true; }
-      sendAuthJson(res, 200, { post, replies: await loadCommunityReplies(post.id) });
+      sendAuthJson(res, 200, { post, replies: await loadCommunityReplies(post.id, viewer ? viewer.id : '') });
     } catch (err) { communityServerError(res, 'post', err); }
     return true;
   }
@@ -11973,6 +12629,65 @@ async function handleCommunityRoutes(req, res, pathname) {
     return true;
   }
 
+  // ── Reports + blocks (UGC safety). Same writer gate as posting. ──
+  const reportMatch = pathname.match(/^\/api\/community\/(posts|replies|profiles)\/([^/]+)\/report$/);
+  if (reportMatch && method === 'POST') {
+    const user = await requireCommunityWriterJson(req, res);
+    if (!user) return true;
+    const parsedBody = await readCommunityJsonBody(req);
+    if (!parsedBody.body) { sendAuthJson(res, parsedBody.status, { error: 'Invalid request.' }); return true; }
+    const reason = typeof parsedBody.body.reason === 'string' ? parsedBody.body.reason : '';
+    if (!Object.prototype.hasOwnProperty.call(CONTENT_REPORT_REASONS, reason)) { sendAuthJson(res, 400, { error: 'Pick a reason for your report.' }); return true; }
+    const details = cleanProfileText(parsedBody.body.details);
+    if (details.length > CONTENT_REPORT_DETAILS_MAX) { sendAuthJson(res, 400, { error: `Keep details to ${CONTENT_REPORT_DETAILS_MAX} characters or fewer.` }); return true; }
+    if (!authRateAllowed('community_report_user', user.id)) { sendAuthJson(res, 429, { error: "You've sent a lot of reports. Try again later." }); return true; }
+    const hit = authRateRecord('community_report_user', user.id);
+    const targetType = { posts: 'community_post', replies: 'community_reply', profiles: 'player_profile' }[reportMatch[1]];
+    try {
+      const result = await createContentReport({ reporterId: user.id, targetType, targetId: reportMatch[2], reason, details });
+      if (!result.created) authRateRelease('community_report_user', user.id, hit);
+      sendAuthJson(res, 200, { ok: true, already_reported: !result.created, message: 'Thanks. Our moderators review reports within 24 hours.' });
+    } catch (err) {
+      authRateRelease('community_report_user', user.id, hit);
+      if (err.code === 'REPORT_TARGET_NOT_FOUND') { sendAuthJson(res, 404, { error: err.message }); return true; }
+      if (err.code === 'REPORT_OWN_CONTENT' || err.code === 'REPORT_INVALID_REASON') { sendAuthJson(res, 400, { error: err.message }); return true; }
+      communityServerError(res, 'report', err);
+    }
+    return true;
+  }
+
+  const blockMatch = pathname.match(/^\/api\/community\/users\/([^/]+)\/(block|unblock)$/);
+  if (blockMatch && method === 'POST') {
+    const user = await requireCommunityWriterJson(req, res);
+    if (!user) return true;
+    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) { req.resume(); sendAuthJson(res, 400, { error: 'Invalid request.' }); return true; }
+    req.resume();
+    let handle = '';
+    try { handle = normalizeUsername(decodeURIComponent(blockMatch[1]).replace(/^@/, '')); } catch {}
+    if (!isValidUsername(handle)) { sendAuthJson(res, 404, { error: 'Account not found.' }); return true; }
+    if (!authRateAllowed('community_block_user', user.id)) { sendAuthJson(res, 429, { error: 'Too many changes. Try again later.' }); return true; }
+    const hit = authRateRecord('community_block_user', user.id);
+    try {
+      const target = await getUserByNormalizedUsername(handle);
+      if (!target) { authRateRelease('community_block_user', user.id, hit); sendAuthJson(res, 404, { error: 'Account not found.' }); return true; }
+      if (blockMatch[2] === 'block') await blockUser(user.id, target.id);
+      else await unblockUser(user.id, target.id);
+      sendAuthJson(res, 200, { ok: true, blocked: blockMatch[2] === 'block', username: target.username });
+    } catch (err) {
+      authRateRelease('community_block_user', user.id, hit);
+      if (err.code === 'BLOCK_SELF') { sendAuthJson(res, 400, { error: err.message }); return true; }
+      communityServerError(res, 'block', err);
+    }
+    return true;
+  }
+
+  if (pathname === '/api/community/blocks' && method === 'GET') {
+    const user = await requireCommunityWriterJson(req, res);
+    if (!user) return true;
+    try { sendAuthJson(res, 200, { ok: true, blocked: await listBlockedUsers(user.id) }); } catch (err) { communityServerError(res, 'blocks', err); }
+    return true;
+  }
+
   if (isApi) { sendAuthJson(res, 404, { error: 'Not found.' }); return true; }
 
   if (pathname === '/community' && method === 'GET') {
@@ -12007,7 +12722,7 @@ async function handleCommunityRoutes(req, res, pathname) {
         res.end(renderCommunityNotFoundPage());
         return true;
       }
-      const replies = await loadCommunityReplies(post.id);
+      const replies = await loadCommunityReplies(post.id, viewer ? viewer.id : '');
       sendAuthHtml(res, renderCommunityPostPage({ post, replies, viewer }));
       logPageVisit(req, '/community/post');
     } catch (err) {
@@ -12028,6 +12743,7 @@ async function handleCommunityRoutes(req, res, pathname) {
 const ADMIN_ACCOUNT_ERROR_STATUS = {
   INVALID_STATUS: 400, INVALID_FILTER: 400, INVALID_TRANSITION: 409, STATUS_UNCHANGED: 409, STATUS_CONFLICT: 409,
   USER_NOT_FOUND: 404, COMMUNITY_POST_NOT_FOUND: 404, COMMUNITY_REPLY_NOT_FOUND: 404,
+  REPORT_INVALID_TARGET: 400, REPORT_INVALID_ACTION: 400, REPORT_TARGET_NOT_FOUND: 404,
 };
 
 function adminAccountError(res, where, err) {
@@ -12099,6 +12815,21 @@ async function handleAdminAccountRoutes(req, res, pathname) {
     return true;
   }
 
+  if (pathname === '/api/admin/reports' && method === 'GET') {
+    try { sendAuthJson(res, 200, { ok: true, items: await listOpenContentReports() }); } catch (err) { adminAccountError(res, 'reports', err); }
+    return true;
+  }
+  if (pathname === '/api/admin/reports/resolve') {
+    if (method !== 'POST') { sendAuthJson(res, 405, { ok: false, error: 'Method not allowed.' }); return true; }
+    const body = await readAdminAccountJson(req, res);
+    if (!body) return true;
+    try {
+      const result = await resolveContentReports(String(body.target_type || ''), String(body.target_id || ''), String(body.action || ''));
+      sendAuthJson(res, 200, { ok: true, ...result });
+    } catch (err) { adminAccountError(res, 'reports-resolve', err); }
+    return true;
+  }
+
   const modMatch = pathname.match(/^\/api\/admin\/community\/(posts|replies)\/([^/]+)\/remove$/);
   if (modMatch) {
     if (method !== 'POST') { sendAuthJson(res, 405, { ok: false, error: 'Method not allowed.' }); return true; }
@@ -12115,10 +12846,31 @@ async function handleAdminAccountRoutes(req, res, pathname) {
   return false;
 }
 
+// In-app presentation only (see isNativeAppRequest): the anonymous Firebase
+// chat is not moderated to store standards, and site administration is
+// web-only. Admin authorization itself is unchanged — /admin and /api/admin/*
+// still require the admin session on every client; this just keeps those
+// surfaces out of the store apps.
+function handleNativeAppExclusions(req, res, pathname) {
+  if (pathname.startsWith('/api/admin/')) {
+    sendAuthJson(res, 403, { error: 'Not available in the app.' });
+    return true;
+  }
+  const isChat = pathname === '/chat' || pathname === '/chat.html';
+  const isAdmin = pathname === '/admin' || pathname.startsWith('/admin/');
+  if (!isChat && !isAdmin) return false;
+  res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(renderLayout('Not available in the app | ATMwithNoPIN', `<section class="card" style="margin-top:1.5rem;"><h1 style="font-size:2rem;">Not available in the app</h1>
+    <p class="body-text">${isChat ? 'The chat room is only available on the website.' : 'Site administration is only available on the website.'}</p>
+    <p style="margin-top:1rem;"><a href="/community">Go to The Fish Tank →</a></p></section>`));
+  return true;
+}
+
 const server = http.createServer(async (req, res) => {
   const parsed = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = parsed.pathname;
 
+  if (isNativeAppRequest(req) && handleNativeAppExclusions(req, res, pathname)) return;
   if (await handleAuthRoutes(req, res, pathname)) return;
   if (await handleCommunityRoutes(req, res, pathname)) return;
 
@@ -13684,14 +14436,16 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
           <p class="pw-hp-teaser"><span class="pw-hp-teaser-q">Which Poker Wildlife species are you?</span> Field identification test coming soon.</p>
         </div>
       </section>`;
-      const html = data
+      const composed = data
         .replace('<!-- POKER_WILDLIFE_FEATURE -->', wildlifeSection)
         .replace('<!-- BLOG_PREVIEW -->', `<div class="section-divider"><div class="hp-section" id="stories"><p class="section-label">// Latest from the ATM</p><h2>Latest Stories</h2>${featuredHtml}<div class="section-cta-row"><a href="/blog" class="section-cta-link">View all stories →</a></div></div></div>`)
         .replace('<!-- RECENT_POSTS -->', '')
         .replace('<!-- CHRONICLES_PREVIEW -->', chronSection)
         .replace('<!-- TOURNAMENT_JOURNEY -->', renderTournamentSection())
         .replace(/ATM With No PIN — Dhezz/g, 'ATMNOPIN™ Poker | Official Site')
-        .replace(/<title>ATM With No PIN — Dhezz<\/title>/, '<title>ATMNOPIN™ Poker | Official Site</title>');
+        .replace(/<title>ATM With No PIN — Dhezz<\/title>/, '<title>ATMNOPIN™ Poker | Official Site</title>')
+      // The apps collect no visitor analytics (the tracker also self-disables in-app).
+      const html = isNativeAppRequest(req) ? composed.replace('<script type="module" src="/visitor-tracker.js"></script>', '') : composed;
       // The homepage is composed fresh from live DB content on every request
       // (blog, chronicles, Poker Wildlife). It must never be served from an HTTP
       // cache, the bfcache, or a stale speculative prerender — otherwise a
@@ -13709,6 +14463,11 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
   }
 
   const urlPath = pathname === '/' ? '/index.html' : pathname;
+  if (!isPublicStaticPath(urlPath)) {
+    res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(renderLayout('Not found', `<section class="card"><h1>Not found</h1><p class="body-text">The page you requested is not available.</p></section>`));
+    return;
+  }
   const filePath = path.join(__dirname, urlPath);
   const ext = path.extname(filePath).toLowerCase();
   const contentType = mimeTypes[ext] || 'application/octet-stream';
@@ -13774,6 +14533,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  start,
   initializeDatabase,
   safeLocalNextPath,
   USER_SESSION_COOKIE,
@@ -13825,5 +14585,16 @@ module.exports = {
   resolveAtmAvatar,
   getUserAvatarState,
   setUserAvatarPreference,
+  containsBlockedCommunityTerm,
+  createContentReport,
+  listOpenContentReports,
+  resolveContentReports,
+  blockUser,
+  unblockUser,
+  listBlockedUsers,
+  deleteUserAccount,
+  isNativeAppRequest,
+  isPublicStaticPath,
+  NATIVE_APP_UA_MARKER,
   server,
 };

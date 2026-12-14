@@ -33,6 +33,7 @@ A poker entertainment brand site for Dhezz (`@ATMwithNoPIN`). The site is a Node
 | `/community` | server-rendered | Community social feed (Sprint 1C.1); `?channel=<slug>` filters |
 | `/community/post/:id` | server-rendered | Single Community post + flat replies |
 | `/community-wall` | server-rendered | Public **player directory** (unchanged; not the social feed) |
+| `/account/delete` | server-rendered | Account deletion (public info page; confirm form when signed in) |
 
 ## Design System
 
@@ -215,6 +216,20 @@ Lightweight, **mobile-first** Twitter/X-style feed. Routes/pages/helpers sit jus
 - **Rate limits** (`AUTH_RATE_LIMITS`, in-memory): `community_post_user` 10/h, `community_reply_user` 30/h, `community_like_user` 120/h; validation failures never count and server failures release the hit.
 - **Not built yet**: DMs, follows, user channels, reposts, hashtags, notifications, realtime/WebSockets, uploads, polls, moderation UI, reports/blocking.
 - Smoke test: `node scripts/smoke-community.js` (in-process server, temp SQLite, fetch stubbed).
+
+## Mobile apps (Phase 1, `mobile/`)
+
+Capacitor 9 iOS/Android shell (`com.atmwithnopin.app`, "ATM with No PIN"). Docs: `docs/mobile/` (ARCHITECTURE, COMPLIANCE, PHASE2, README).
+
+- **Shape**: no `server.url`. Bundled `mobile/www/` launcher → `location.replace('https://atmwithnopin.com/')`; `server.allowNavigation` = atmwithnopin.com + www (other hosts open in the system browser); `server.errorPath` = bundled offline screen. Plugins: App + Share only. Cookie auth unchanged (pages are first-party in the WebView).
+- **UA marker** `ATMwithNoPINApp/` (`isNativeAppRequest`): **presentation/privacy only, never authorization**. In-app: no `logPageVisit`, homepage strips `visitor-tracker.js`, `/chat*` + `/admin*` → 404 page, `/api/admin/*` → 403 (`handleNativeAppExclusions`, runs before `handleAuthRoutes`).
+- **`APP_SHELL_HEAD`** (safe areas, `viewport-fit=cover`, `[data-web-only]`/`[data-app-only]`) goes after `THEME_EARLY_SCRIPT` in `renderLayout`; `index.html`/`shop.html` hold a copy — keep identical. `app-shell.js` (loaded everywhere, no-op on web): native share for `[data-native-share]`, Android back (WebView back, minimize on first page), same-site `target=_blank` stays in-app.
+- **Static allowlist** `isPublicStaticPath()`: only root-level html/css/images, flat `/uploads/*` images (no html/svg), and `/account-nav.js`, `/visitor-tracker.js`, `/app-shell.js`. Add any new public script there.
+- **UGC safety**: `content_reports` (unique per reporter+target) + `user_blocks` (both DBs). `POST /api/community/(posts|replies|profiles)/:id/report`, `POST /api/community/users/:username/(block|unblock)`, `GET /api/community/blocks`; blocked authors are filtered from the blocker's feed/replies (`COMMUNITY_NOT_BLOCKED_SQL`). Objectionable-term filter `containsBlockedCommunityTerm` in `cleanCommunityBody`. Admin **Reports** tab: `GET /api/admin/reports`, `POST /api/admin/reports/resolve` (remove = soft-delete post/reply or reject profile; dismiss).
+- **Account deletion**: `/account/delete` + `POST /api/account/delete` (`confirm: 'DELETE'`) → `deleteUserAccount()` in one transaction (likes, replies, posts, blocks, filed reports, sessions, codes, profile link + linked `player_submissions` row, user). Consent logs kept; Cloudinary images not purged.
+- **Terms gate**: `/api/account/username` requires `accept_terms: true` (21+, Terms, Guidelines, Privacy) and logs consent `account_terms_age21`. AI buttons show `AI_PROVIDER_DISCLOSURE` (OpenAI).
+- **Build**: `mobile/` needs Node ≥24 (`npx -y -p node@24 ...`); `mobile/node_modules` is not committed. `node mobile/scripts/verify-config.mjs production|ci` after `cap sync`. CI: `.github/workflows/mobile-native-build.yml` (Android debug APK in production config; iOS simulator build + launch/offline test against `mobile/scripts/ci-synthetic-server.cjs`, never production).
+- Smoke test: `node scripts/smoke-mobile-readiness.js`.
 
 ## Firebase Configuration
 
