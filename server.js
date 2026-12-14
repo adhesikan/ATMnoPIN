@@ -264,13 +264,13 @@ async function initializeDatabase() {
         deleted_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS review_accounts (
-        user_id TEXT PRIMARY KEY,
+        email_normalized TEXT PRIMARY KEY,
         label TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS review_passes (
         id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
+        email_normalized TEXT NOT NULL,
         pass_hash TEXT NOT NULL UNIQUE,
         label TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
@@ -279,7 +279,7 @@ async function initializeDatabase() {
         last_used_at TEXT,
         use_count INTEGER NOT NULL DEFAULT 0
       );
-      CREATE INDEX IF NOT EXISTS idx_review_passes_user ON review_passes (user_id);
+      CREATE INDEX IF NOT EXISTS idx_review_passes_email ON review_passes (email_normalized);
     `);
     return;
   }
@@ -483,13 +483,13 @@ async function initializeDatabase() {
         deleted_at TIMESTAMPTZ NOT NULL
       );
       CREATE TABLE IF NOT EXISTS review_accounts (
-        user_id TEXT PRIMARY KEY,
+        email_normalized TEXT PRIMARY KEY,
         label TEXT NOT NULL DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL
       );
       CREATE TABLE IF NOT EXISTS review_passes (
         id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
+        email_normalized TEXT NOT NULL,
         pass_hash TEXT NOT NULL UNIQUE,
         label TEXT NOT NULL DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL,
@@ -498,7 +498,7 @@ async function initializeDatabase() {
         last_used_at TIMESTAMPTZ,
         use_count INTEGER NOT NULL DEFAULT 0
       );
-      CREATE INDEX IF NOT EXISTS idx_review_passes_user ON review_passes (user_id);
+      CREATE INDEX IF NOT EXISTS idx_review_passes_email ON review_passes (email_normalized);
     `);
   }
 }
@@ -891,6 +891,11 @@ async function getCurrentUser(req) {
     if (!user || user.status !== 'active') return null;
     // Accepted 21+/Terms version (null = never accepted the current terms).
     try { user.terms_version = await getUserTermsVersion(user.id); } catch { user.terms_version = null; }
+    // App-store review accounts only stay signed in while they hold an active
+    // (unexpired, unrevoked) review pass: revoking or expiry ends access.
+    const review = await getReviewAccess(user.email_normalized);
+    if (review.is_review_account && !review.has_active_pass) return null;
+    user.is_review_account = review.is_review_account;
     return user;
   } catch (err) {
     console.error('[auth] session lookup failed:', err && err.code ? err.code : 'error');
@@ -921,6 +926,7 @@ const AUTH_RATE_LIMITS = {
   ai_report_ip: { limit: 20, windowMs: 60 * 60 * 1000 }, // AI-output reports per client IP
   admin_login_ip: { limit: 10, windowMs: 15 * 60 * 1000 }, // failed /admin logins per client IP
   admin_login_global: { limit: 50, windowMs: 60 * 60 * 1000 }, // failed /admin logins across all clients
+  review_pass_email: { limit: 10, windowMs: 60 * 60 * 1000 }, // failed review-pass sign-ins per review account
 };
 const authRateBuckets = new Map();
 
@@ -1272,12 +1278,19 @@ const COMMUNITY_AUTHOR_JOINS = `JOIN users u ON u.id = x.user_id
 
 // Hides authors the viewer has blocked. One "?" = the viewer's user id ('' when
 // signed out, which matches no block row).
-const COMMUNITY_NOT_BLOCKED_SQL = 'AND NOT EXISTS (SELECT 1 FROM user_blocks ub WHERE ub.blocker_user_id = ? AND ub.blocked_user_id = x.user_id)';
+// Also hides content by app-review accounts from everyone except its author:
+// a second "?" = the viewer's user id. Expects alias u (the author).
+const COMMUNITY_NOT_BLOCKED_SQL = `AND NOT EXISTS (SELECT 1 FROM user_blocks ub WHERE ub.blocker_user_id = ? AND ub.blocked_user_id = x.user_id)
+  AND (x.user_id = ? OR NOT EXISTS (SELECT 1 FROM review_accounts ra WHERE ra.email_normalized = u.email_normalized))`;
+// Row (alias given) is not by a review account, or is the viewer's own. One "?" = viewer id.
+const communityNotReviewSql = (alias) => `(${alias}.user_id = ? OR NOT EXISTS (SELECT 1 FROM users ru JOIN review_accounts ra ON ra.email_normalized = ru.email_normalized WHERE ru.id = ${alias}.user_id))`;
+// Viewer id repeated once per "?" that the post query needs before its WHERE extras.
+const communityViewerParams = (viewerId) => Array(5).fill(String(viewerId || ''));
 
 function communityPostQuery(where, order, limit) {
   const base = (author, active) => `SELECT x.id, x.body, x.created_at, c.slug AS channel_slug, c.name AS channel_name, ${author},
-    (SELECT COUNT(*) FROM community_likes l WHERE l.post_id = x.id) AS like_count,
-    (SELECT COUNT(*) FROM community_replies r WHERE r.post_id = x.id AND r.deleted_at IS NULL) AS reply_count,
+    (SELECT COUNT(*) FROM community_likes l WHERE l.post_id = x.id AND ${communityNotReviewSql('l')}) AS like_count,
+    (SELECT COUNT(*) FROM community_replies r WHERE r.post_id = x.id AND r.deleted_at IS NULL AND ${communityNotReviewSql('r')}) AS reply_count,
     EXISTS (SELECT 1 FROM community_likes lv WHERE lv.post_id = x.id AND lv.user_id = ?) AS liked_by_me
   FROM community_posts x
   JOIN community_channels c ON c.id = x.channel_id AND c.is_active = ${active}
@@ -1330,7 +1343,7 @@ function publicCommunityReply(row) {
 // Newest first. channelSlug '' = all active channels.
 async function loadCommunityFeed({ channelSlug = '', limit = COMMUNITY_FEED_DEFAULT_LIMIT, viewerId = '' } = {}) {
   const n = Math.min(Math.max(parseInt(limit, 10) || COMMUNITY_FEED_DEFAULT_LIMIT, 1), COMMUNITY_FEED_MAX_LIMIT);
-  const params = [String(viewerId || ''), String(viewerId || '')];
+  const params = communityViewerParams(viewerId);
   let where = '';
   if (channelSlug) { where = 'AND c.slug = ?'; params.push(channelSlug); }
   params.push(n);
@@ -1341,7 +1354,7 @@ async function loadCommunityFeed({ channelSlug = '', limit = COMMUNITY_FEED_DEFA
 // One visible (not deleted, active channel) post, or null.
 async function loadCommunityPost(postId, viewerId = '') {
   if (!COMMUNITY_ID_RE.test(String(postId || ''))) return null;
-  const row = await identityGet(...communityPostQuery('AND x.id = ?', 'x.created_at DESC', false), [String(viewerId || ''), String(viewerId || ''), String(postId)]);
+  const row = await identityGet(...communityPostQuery('AND x.id = ?', 'x.created_at DESC', false), [...communityViewerParams(viewerId), String(postId)]);
   return row ? publicCommunityPost(row) : null;
 }
 
@@ -1351,7 +1364,7 @@ async function loadCommunityReplies(postId, viewerId = '') {
     FROM community_replies x ${COMMUNITY_AUTHOR_JOINS}
     WHERE x.post_id = ? AND x.deleted_at IS NULL ${COMMUNITY_NOT_BLOCKED_SQL}
     ORDER BY x.created_at ASC, x.id ASC LIMIT ?`;
-  const rows = await identityAll(...communitySql(q(COMMUNITY_AUTHOR_PG), q(COMMUNITY_AUTHOR_SQLITE)), [String(postId), String(viewerId || ''), COMMUNITY_REPLIES_MAX]);
+  const rows = await identityAll(...communitySql(q(COMMUNITY_AUTHOR_PG), q(COMMUNITY_AUTHOR_SQLITE)), [String(postId), String(viewerId || ''), String(viewerId || ''), COMMUNITY_REPLIES_MAX]);
   return rows.map(publicCommunityReply);
 }
 
@@ -1368,7 +1381,7 @@ async function createCommunityPost({ userId, channelSlug, body } = {}) {
 }
 
 async function createCommunityReply({ userId, postId, body } = {}) {
-  if (!(await loadCommunityPost(postId))) throw identityError('COMMUNITY_POST_NOT_FOUND', 'Post not found.');
+  if (!(await loadCommunityPost(postId, userId))) throw identityError('COMMUNITY_POST_NOT_FOUND', 'Post not found.');
   const id = crypto.randomUUID();
   const now = communityNowIso();
   await identityRun(...communitySql(
@@ -1385,7 +1398,7 @@ async function createCommunityReply({ userId, postId, body } = {}) {
 // not liked → liked, liked → unliked. The (post_id, user_id) primary key makes
 // duplicate like rows impossible. Returns { liked, like_count }.
 async function toggleCommunityLike({ userId, postId } = {}) {
-  if (!(await loadCommunityPost(postId))) throw identityError('COMMUNITY_POST_NOT_FOUND', 'Post not found.');
+  if (!(await loadCommunityPost(postId, userId))) throw identityError('COMMUNITY_POST_NOT_FOUND', 'Post not found.');
   const removed = await identityRun(...communitySql(
     'DELETE FROM community_likes WHERE post_id = ? AND user_id = ?',
     'DELETE FROM community_likes WHERE post_id = ? AND user_id = ?'
@@ -1397,9 +1410,9 @@ async function toggleCommunityLike({ userId, postId } = {}) {
     ), [String(postId), String(userId), new Date().toISOString()]);
   }
   const countRow = await identityGet(...communitySql(
-    'SELECT COUNT(*) AS n FROM community_likes WHERE post_id = ?',
-    'SELECT COUNT(*) AS n FROM community_likes WHERE post_id = ?'
-  ), [String(postId)]);
+    `SELECT COUNT(*) AS n FROM community_likes l WHERE l.post_id = ? AND ${communityNotReviewSql('l')}`,
+    `SELECT COUNT(*) AS n FROM community_likes l WHERE l.post_id = ? AND ${communityNotReviewSql('l')}`
+  ), [String(postId), String(userId)]);
   return { liked: !removed, like_count: Number(countRow && countRow.n) || 0 };
 }
 
@@ -2008,6 +2021,178 @@ async function updateMediaDeletionItem(id, action) {
   throw identityError('MEDIA_INVALID_ACTION', 'Invalid action.');
 }
 
+// ── App-store review accounts (restricted, non-admin) ───────────────────────
+// An admin designates an email as a review account and issues a review pass:
+// 16 random digits, shown once, stored only as a SHA-256 hash, expiring in at
+// most REVIEW_PASS_MAX_DAYS and revocable. The reviewer signs in with the
+// normal /login flow, typing the pass where the emailed code would go; no
+// email is ever sent to a review-account address. Review accounts are ordinary
+// (non-admin) users whose Fish Tank posts, replies, likes and Poker Profile are
+// visible only to themselves. Keyed by email so the flag survives the reviewer
+// testing in-app account deletion.
+const REVIEW_PASS_DIGITS = 16;
+const REVIEW_PASS_MAX_DAYS = 30;
+const REVIEW_PASS_RE = /^[0-9]{16}$/;
+
+function hashReviewPass(pass) {
+  return hashAuthToken(`review-pass:${pass}`);
+}
+
+function generateReviewPass() {
+  let out = '';
+  while (out.length < REVIEW_PASS_DIGITS) out += String(crypto.randomInt(0, 10));
+  return out;
+}
+
+async function getReviewAccess(emailNormalized) {
+  const email = String(emailNormalized || '');
+  if (!email) return { is_review_account: false, has_active_pass: false };
+  const nowIso = new Date().toISOString();
+  const row = await identityGet(...communitySql(
+    `SELECT (SELECT COUNT(*) FROM review_accounts WHERE email_normalized = ?) AS acct,
+       (SELECT COUNT(*) FROM review_passes WHERE email_normalized = ? AND revoked_at IS NULL AND expires_at > ?) AS passes`,
+    `SELECT (SELECT COUNT(*) FROM review_accounts WHERE email_normalized = ?) AS acct,
+       (SELECT COUNT(*) FROM review_passes WHERE email_normalized = ? AND revoked_at IS NULL AND expires_at > ?) AS passes`
+  ), [email, email, nowIso]);
+  return { is_review_account: Number(row && row.acct) > 0, has_active_pass: Number(row && row.passes) > 0 };
+}
+
+async function isReviewAccountEmail(emailNormalized) {
+  return (await getReviewAccess(emailNormalized)).is_review_account;
+}
+
+async function createReviewAccount({ email, label = '' } = {}) {
+  const norm = normalizeUserEmail(email);
+  if (!looksLikeEmail(norm)) throw identityError('REVIEW_INVALID_EMAIL', 'Enter a valid email address.');
+  const cleanLabel = String(label || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 80);
+  const existing = await getUserByNormalizedEmail(norm);
+  // Never convert an established real account (with content or a profile) into
+  // a hidden review account; use a fresh address for reviewers.
+  if (existing && (existing.username_normalized || (await getUserProfileLink(existing.id)))) {
+    throw identityError('REVIEW_EMAIL_IN_USE', 'That email already belongs to a set-up ATM account. Use a new, dedicated address for app review.');
+  }
+  await identityRun(...communitySql(
+    'INSERT INTO review_accounts (email_normalized, label, created_at) VALUES (?, ?, ?) ON CONFLICT (email_normalized) DO UPDATE SET label = EXCLUDED.label',
+    'INSERT INTO review_accounts (email_normalized, label, created_at) VALUES (?, ?, ?) ON CONFLICT (email_normalized) DO UPDATE SET label = excluded.label'
+  ), [norm, cleanLabel, new Date().toISOString()]);
+  return { email: norm, label: cleanLabel };
+}
+
+// Returns the plaintext pass exactly once; only its hash is stored.
+async function issueReviewPass({ email, label = '', days = 14 } = {}) {
+  const norm = normalizeUserEmail(email);
+  if (!(await isReviewAccountEmail(norm))) throw identityError('REVIEW_NOT_FOUND', 'Create the review account first.');
+  const d = parseInt(days, 10);
+  if (!Number.isFinite(d) || d < 1 || d > REVIEW_PASS_MAX_DAYS) throw identityError('REVIEW_INVALID_DAYS', `Passes last 1 to ${REVIEW_PASS_MAX_DAYS} days.`);
+  const pass = generateReviewPass();
+  const id = crypto.randomUUID();
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + d * 24 * 60 * 60 * 1000).toISOString();
+  await identityRun(...communitySql(
+    'INSERT INTO review_passes (id, email_normalized, pass_hash, label, created_at, expires_at, use_count) VALUES (?, ?, ?, ?, ?, ?, 0)',
+    'INSERT INTO review_passes (id, email_normalized, pass_hash, label, created_at, expires_at, use_count) VALUES (?, ?, ?, ?, ?, ?, 0)'
+  ), [id, norm, hashReviewPass(pass), String(label || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 80), now.toISOString(), expiresAt]);
+  console.log('[review] pass issued id=' + id);
+  return { id, pass, expires_at: expiresAt };
+}
+
+async function revokeSessionsForEmail(norm) {
+  const user = await getUserByNormalizedEmail(norm);
+  if (user) await revokeAllUserSessions(user.id);
+}
+
+async function revokeReviewPass(id) {
+  const row = await identityGet(...communitySql(
+    'SELECT email_normalized FROM review_passes WHERE id = ?', 'SELECT email_normalized FROM review_passes WHERE id = ?'
+  ), [String(id)]);
+  if (!row) throw identityError('REVIEW_NOT_FOUND', 'Pass not found.');
+  await identityRun(...communitySql(
+    'UPDATE review_passes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
+    'UPDATE review_passes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL'
+  ), [new Date().toISOString(), String(id)]);
+  // getCurrentUser also refuses review accounts without an active pass; ending
+  // sessions here makes revocation immediate even if another pass is active.
+  await revokeSessionsForEmail(row.email_normalized);
+  console.log('[review] pass revoked id=' + id);
+  return true;
+}
+
+// Revokes every pass and signs the reviewer out. The account stays marked as a
+// review account so anything it posted stays hidden from everyone else.
+async function revokeReviewAccount(email) {
+  const norm = normalizeUserEmail(email);
+  if (!(await isReviewAccountEmail(norm))) throw identityError('REVIEW_NOT_FOUND', 'Review account not found.');
+  await identityRun(...communitySql(
+    'UPDATE review_passes SET revoked_at = ? WHERE email_normalized = ? AND revoked_at IS NULL',
+    'UPDATE review_passes SET revoked_at = ? WHERE email_normalized = ? AND revoked_at IS NULL'
+  ), [new Date().toISOString(), norm]);
+  await revokeSessionsForEmail(norm);
+  return true;
+}
+
+async function listReviewAccounts() {
+  const accounts = await identityAll(...communitySql(
+    'SELECT email_normalized, label, created_at FROM review_accounts ORDER BY created_at DESC',
+    'SELECT email_normalized, label, created_at FROM review_accounts ORDER BY created_at DESC'
+  ), []);
+  const passes = await identityAll(...communitySql(
+    'SELECT id, email_normalized, label, created_at, expires_at, revoked_at, last_used_at, use_count FROM review_passes ORDER BY created_at DESC',
+    'SELECT id, email_normalized, label, created_at, expires_at, revoked_at, last_used_at, use_count FROM review_passes ORDER BY created_at DESC'
+  ), []);
+  const now = Date.now();
+  return accounts.map((a) => ({
+    email: a.email_normalized,
+    label: a.label || '',
+    created_at: a.created_at,
+    passes: passes.filter((p) => p.email_normalized === a.email_normalized).map((p) => ({
+      id: p.id, label: p.label || '', created_at: p.created_at, expires_at: p.expires_at,
+      revoked_at: p.revoked_at || null, last_used_at: p.last_used_at || null, use_count: Number(p.use_count) || 0,
+      active: !p.revoked_at && new Date(p.expires_at).getTime() > now,
+    })),
+  }));
+}
+
+// Matches by hash (the stored value), then checks the account, expiry and
+// revocation. Returns the pass id or null; records use on success.
+async function consumeReviewPass(emailNormalized, pass) {
+  if (!REVIEW_PASS_RE.test(String(pass || ''))) return null;
+  const row = await identityGet(...communitySql(
+    'SELECT id, email_normalized, expires_at, revoked_at FROM review_passes WHERE pass_hash = ?',
+    'SELECT id, email_normalized, expires_at, revoked_at FROM review_passes WHERE pass_hash = ?'
+  ), [hashReviewPass(pass)]);
+  if (!row || !safeEqualString(row.email_normalized, String(emailNormalized || ''))) return null;
+  if (row.revoked_at || !(new Date(row.expires_at).getTime() > Date.now())) return null;
+  await identityRun(...communitySql(
+    'UPDATE review_passes SET last_used_at = ?, use_count = use_count + 1 WHERE id = ?',
+    'UPDATE review_passes SET last_used_at = ?, use_count = use_count + 1 WHERE id = ?'
+  ), [new Date().toISOString(), row.id]);
+  console.log('[review] pass used id=' + row.id);
+  return row.id;
+}
+
+// player_submissions ids linked to review accounts (hidden from the public).
+async function loadReviewProfileOwners() {
+  const rows = await identityAll(...communitySql(
+    `SELECT upl.player_submission_id AS pid, upl.user_id AS uid FROM user_profile_links upl
+       JOIN users u ON u.id = upl.user_id JOIN review_accounts ra ON ra.email_normalized = u.email_normalized`,
+    `SELECT upl.player_submission_id AS pid, upl.user_id AS uid FROM user_profile_links upl
+       JOIN users u ON u.id = upl.user_id JOIN review_accounts ra ON ra.email_normalized = u.email_normalized`
+  ), []);
+  return new Map(rows.map((r) => [String(r.pid), String(r.uid)]));
+}
+
+// Drops review-account profiles from public listings, except the viewer's own.
+async function withoutReviewProfiles(submissions, viewer) {
+  let owners;
+  try { owners = await loadReviewProfileOwners(); } catch (err) {
+    console.error('[review] profile filter failed:', err && err.code ? err.code : 'error');
+    owners = new Map();
+  }
+  if (!owners.size) return submissions;
+  const viewerId = viewer && viewer.id ? String(viewer.id) : '';
+  return submissions.filter((s) => !owners.has(String(s.id)) || (viewerId && owners.get(String(s.id)) === viewerId));
+}
+
 // Runs fn(run) in one DB transaction; run(pgSql, sqliteSql, params) → rows changed.
 async function identityTransaction(fn) {
   if (pgPool) {
@@ -2092,8 +2277,6 @@ async function deleteUserAccount(userId) {
       await run(...q('DELETE FROM email_verification_codes WHERE user_id = ?'), [uid]);
       await run(...q('DELETE FROM user_profile_links WHERE user_id = ?'), [uid]);
       await run(...q('DELETE FROM user_terms_acceptance WHERE user_id = ?'), [uid]);
-      await run(...q('DELETE FROM review_passes WHERE user_id = ?'), [uid]);
-      await run(...q('DELETE FROM review_accounts WHERE user_id = ?'), [uid]);
       c.profiles = 0;
       for (const id of profileIds) {
         await run(...q('INSERT INTO player_submission_tombstones (id, deleted_at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING'), [id, nowIso]);
@@ -6369,7 +6552,77 @@ function renderAdminAccountsPanel() {
         aaState.offset = 0;
         loadList();
       });
-      window.aaShowAccounts = function () { if (!loaded) loadList(); };
+      window.aaShowAccounts = function () { if (!loaded) loadList(); if (window.raLoad) window.raLoad(); };
+    })();
+    </script>
+    ${renderAdminReviewAccessBlock()}`;
+}
+
+// App-store review access: restricted non-admin reviewer accounts + passes.
+function renderAdminReviewAccessBlock() {
+  return `<div class="aa-section" id="reviewAccess">
+      <h3>App Store review access</h3>
+      <p class="aa-muted">For Apple/Google reviewers. Use a new, dedicated email address (it never receives mail). Reviewers sign in at /login with that email, tap Send code, then type the 16-digit pass in the code box. Reviewer accounts are normal (non-admin) users; their posts, replies, likes and Poker Profile are visible only to themselves. Passes are shown once, expire within ${REVIEW_PASS_MAX_DAYS} days, and revoking signs the reviewer out.</p>
+      <form class="aa-bar" id="raCreateForm">
+        <input id="raEmail" type="email" placeholder="reviewer email (dedicated)" maxlength="254" autocomplete="off" required />
+        <input id="raLabel" type="text" placeholder="label, e.g. Apple review 1.0" maxlength="80" autocomplete="off" />
+        <button type="submit">Add review account</button>
+      </form>
+      <div id="raPassOnce" class="aa-confirm" hidden></div>
+      <div id="raList"><div class="notice">Loading…</div></div>
+      <p class="aa-status" id="raStatus" role="status"></p>
+    </div>
+    <script>
+    (function () {
+      function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+      function when(iso) { if (!iso) return 'never'; var d = new Date(iso); return isNaN(d) ? esc(iso) : d.toLocaleString(); }
+      function api(url, body) {
+        var opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' } : { credentials: 'same-origin' };
+        return fetch(url, opts).then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok || !d || d.ok === false) throw new Error((d && d.error) || ('Request failed (' + r.status + ')')); return d; }); });
+      }
+      function say(m) { document.getElementById('raStatus').textContent = m || ''; }
+      function load() {
+        var box = document.getElementById('raList');
+        api('/api/admin/review-accounts').then(function (d) {
+          var items = d.items || [];
+          if (!items.length) { box.innerHTML = '<div class="notice">No review accounts.</div>'; return; }
+          box.innerHTML = items.map(function (a) {
+            return '<div class="aa-card"><div class="aa-card-head"><span class="aa-handle">' + esc(a.email) + '</span><span class="aa-muted">' + esc(a.label) + '</span></div>'
+              + (a.passes || []).map(function (p) {
+                return '<div class="aa-item"><span class="aa-badge' + (p.active ? '' : ' is-muted') + '">' + (p.active ? 'active' : (p.revoked_at ? 'revoked' : 'expired')) + '</span> <span class="aa-muted">' + esc(p.label) + ' · expires ' + when(p.expires_at) + ' · used ' + esc(p.use_count) + 'x, last ' + when(p.last_used_at) + '</span>'
+                  + (p.active ? ' <button type="button" class="secondary" data-ra-revoke="' + esc(p.id) + '">Revoke</button>' : '') + '</div>';
+              }).join('')
+              + '<div class="aa-row"><select data-ra-days aria-label="Pass length"><option value="7">7 days</option><option value="14" selected>14 days</option><option value="30">30 days</option></select>'
+              + '<button type="button" data-ra-issue="' + esc(a.email) + '">Issue pass</button>'
+              + '<button type="button" class="secondary" data-ra-revoke-all="' + esc(a.email) + '">Revoke all + sign out</button></div></div>';
+          }).join('');
+        }).catch(function (e) { box.innerHTML = '<div class="notice">Could not load: ' + esc(e.message) + '</div>'; });
+      }
+      window.raLoad = load;
+      document.getElementById('raCreateForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        api('/api/admin/review-accounts', { email: document.getElementById('raEmail').value, label: document.getElementById('raLabel').value })
+          .then(function () { document.getElementById('raEmail').value = ''; say('Review account added. Issue a pass next.'); load(); })
+          .catch(function (err) { say(err.message); });
+      });
+      document.getElementById('raList').addEventListener('click', function (e) {
+        var t = e.target;
+        if (t.dataset.raIssue) {
+          var days = t.parentNode.querySelector('[data-ra-days]').value;
+          api('/api/admin/review-accounts/passes', { email: t.dataset.raIssue, days: Number(days) }).then(function (d) {
+            var box = document.getElementById('raPassOnce');
+            box.hidden = false;
+            box.innerHTML = '<p><strong>Copy this pass now. It will not be shown again.</strong></p><p style="font-size:1.2rem;letter-spacing:.15em;">' + esc(d.pass) + '</p><p class="aa-muted">Expires ' + when(d.expires_at) + '. Put it in the store review notes with the email; never post it publicly.</p>';
+            load();
+          }).catch(function (err) { say(err.message); });
+        } else if (t.dataset.raRevoke) {
+          if (!window.confirm('Revoke this pass and sign the reviewer out?')) return;
+          api('/api/admin/review-passes/' + encodeURIComponent(t.dataset.raRevoke) + '/revoke', {}).then(load).catch(function (err) { say(err.message); });
+        } else if (t.dataset.raRevokeAll) {
+          if (!window.confirm('Revoke every pass for ' + t.dataset.raRevokeAll + ' and sign them out?')) return;
+          api('/api/admin/review-accounts/revoke', { email: t.dataset.raRevokeAll }).then(load).catch(function (err) { say(err.message); });
+        }
+      });
     })();
     </script>`;
 }
@@ -11238,7 +11491,7 @@ function renderLoginPage(next) {
       <p>We sent a 6-digit code to <strong id="sentTo"></strong>.</p>
       <form id="codeForm" novalidate>
         <label for="authCode">6-digit code</label>
-        <input id="authCode" name="code" class="code-input" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required />
+        <input id="authCode" name="code" class="code-input" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,24}" maxlength="24" required />
         <button class="atm-btn" type="submit" id="verifyBtn">VERIFY &amp; ENTER</button>
       </form>
       <p class="muted" style="margin-top:1rem;">Didn't get it? Check spam, or
@@ -11307,7 +11560,8 @@ function renderLoginPage(next) {
     document.getElementById('codeForm').addEventListener('submit', function (e) {
       e.preventDefault();
       var code = codeInput.value.replace(/[^0-9]/g, '');
-      if (code.length !== 6) { atmSay('Enter the 6-digit code from your email.'); codeInput.focus(); return; }
+      // 6 digits = emailed code; 16 digits = app-review pass issued by ATM.
+      if (code.length !== 6 && code.length !== 16) { atmSay('Enter the 6-digit code from your email.'); codeInput.focus(); return; }
       var btn = document.getElementById('verifyBtn');
       btn.disabled = true;
       atmSay('Verifying…');
@@ -12139,6 +12393,11 @@ async function handleAuthRoutes(req, res, pathname) {
     const emailHit = authRateRecord('send_email', email);
     authRateRecord('send_ip', ip);
     try {
+      // Review accounts sign in with an admin-issued pass; never email them.
+      if (await isReviewAccountEmail(email)) {
+        sendAuthJson(res, 200, { ok: true, message: 'If the address can receive mail, a verification code has been sent.' });
+        return true;
+      }
       let user = await getUserByNormalizedEmail(email);
       if (!user) {
         try {
@@ -12185,6 +12444,35 @@ async function handleAuthRoutes(req, res, pathname) {
     const email = normalizeUserEmail(typeof body.email === 'string' ? body.email : '');
     const code = typeof body.code === 'string' ? body.code.trim() : '';
     try {
+      const passDigits = code.replace(/[\s-]/g, '');
+      if (looksLikeEmail(email) && REVIEW_PASS_RE.test(passDigits) && (await isReviewAccountEmail(email))) {
+        if (!authRateAllowed('review_pass_email', email)) {
+          sendAuthJson(res, 429, { error: 'Too many attempts. Please wait and try again.' });
+          return true;
+        }
+        let user = await getUserByNormalizedEmail(email);
+        if (user && user.status !== 'active') { sendAuthJson(res, 400, { error: AUTH_GENERIC_CODE_ERROR }); return true; }
+        const passId = await consumeReviewPass(email, passDigits);
+        if (!passId) {
+          authRateRecord('review_pass_email', email);
+          sendAuthJson(res, 400, { error: AUTH_GENERIC_CODE_ERROR });
+          return true;
+        }
+        if (!user) {
+          try {
+            user = await createUser({ email, display_name: '', status: 'active', trust_level: 'new' });
+          } catch (err) {
+            if (err.code !== 'EMAIL_TAKEN') throw err;
+            user = await getUserByNormalizedEmail(email);
+          }
+        }
+        await markUserLoggedIn(user.id);
+        const token = createSessionToken();
+        await createUserSession({ userId: user.id, tokenHash: hashAuthToken(token) });
+        const link = await getUserProfileLink(user.id);
+        sendAuthJson(res, 200, { ok: true, needs_username: !user.username_normalized, has_profile: !!link }, { 'Set-Cookie': buildUserSessionCookie(token) });
+        return true;
+      }
       const user = looksLikeEmail(email) ? await getUserByNormalizedEmail(email) : null;
       const row = user && user.status === 'active' ? await getLatestLoginVerification(user.id) : null;
       const result = checkEmailVerificationCode(row, code);
@@ -13370,6 +13658,7 @@ const ADMIN_ACCOUNT_ERROR_STATUS = {
   REPORT_INVALID_TARGET: 400, REPORT_INVALID_ACTION: 400, REPORT_TARGET_NOT_FOUND: 404,
   MEDIA_INVALID_ACTION: 400,
   MEDIA_NOT_FOUND: 404,
+  REVIEW_INVALID_EMAIL: 400, REVIEW_INVALID_DAYS: 400, REVIEW_EMAIL_IN_USE: 409, REVIEW_NOT_FOUND: 404,
 };
 
 function adminAccountError(res, where, err) {
@@ -13453,6 +13742,26 @@ async function handleAdminAccountRoutes(req, res, pathname) {
       const result = await resolveContentReports(String(body.target_type || ''), String(body.target_id || ''), String(body.action || ''));
       sendAuthJson(res, 200, { ok: true, ...result });
     } catch (err) { adminAccountError(res, 'reports-resolve', err); }
+    return true;
+  }
+
+  // App-store review accounts + passes (pass plaintext returned once, on issue).
+  if (pathname === '/api/admin/review-accounts' && method === 'GET') {
+    try { sendAuthJson(res, 200, { ok: true, items: await listReviewAccounts() }); } catch (err) { adminAccountError(res, 'review-list', err); }
+    return true;
+  }
+  const reviewPost = pathname === '/api/admin/review-accounts' || pathname === '/api/admin/review-accounts/passes' || pathname === '/api/admin/review-accounts/revoke';
+  const reviewRevokeMatch = pathname.match(/^\/api\/admin\/review-passes\/([^/]+)\/revoke$/);
+  if (reviewPost || reviewRevokeMatch) {
+    if (method !== 'POST') { sendAuthJson(res, 405, { ok: false, error: 'Method not allowed.' }); return true; }
+    const body = await readAdminAccountJson(req, res);
+    if (!body) return true;
+    try {
+      if (reviewRevokeMatch) { await revokeReviewPass(reviewRevokeMatch[1]); sendAuthJson(res, 200, { ok: true }); }
+      else if (pathname === '/api/admin/review-accounts') sendAuthJson(res, 200, { ok: true, account: await createReviewAccount({ email: body.email, label: body.label }) });
+      else if (pathname === '/api/admin/review-accounts/passes') sendAuthJson(res, 200, { ok: true, ...(await issueReviewPass({ email: body.email, label: body.label, days: body.days })) });
+      else { await revokeReviewAccount(body.email); sendAuthJson(res, 200, { ok: true }); }
+    } catch (err) { adminAccountError(res, 'review-access', err); }
     return true;
   }
 
@@ -14441,7 +14750,7 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
 
   if (pathname.match(/^\/players\/[^/]+\/card$/) && req.method === 'GET') {
     const slug = pathname.split('/')[2];
-    const all = await loadSubmissions();
+    const all = await withoutReviewProfiles(await loadSubmissions(), await getCurrentUser(req));
     const player = all.find((p) => p.slug === slug && p.status === 'approved');
     if (!player) {
       res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -14563,7 +14872,7 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
   }
 
   if (pathname === '/community-wall') {
-    const all = await loadSubmissions();
+    const all = await withoutReviewProfiles(await loadSubmissions(), await getCurrentUser(req));
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(renderCommunityWallPage(all));
     logPageVisit(req, pathname);
@@ -14860,7 +15169,7 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
 
   if (pathname.startsWith('/players/')) {
     const slug = pathname.split('/').filter(Boolean).slice(1).join('/');
-    const all = await loadSubmissions();
+    const all = await withoutReviewProfiles(await loadSubmissions(), await getCurrentUser(req));
     const player = all.find((p) => p.slug === slug && p.status === 'approved');
     if (!player) {
       res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -15300,6 +15609,13 @@ module.exports = {
   collectUploadedMediaUrls,
   cloudinaryPublicIdFromUrl,
   processMediaDeletionQueue,
+  createReviewAccount,
+  issueReviewPass,
+  revokeReviewPass,
+  revokeReviewAccount,
+  listReviewAccounts,
+  getReviewAccess,
+  withoutReviewProfiles,
   listMediaDeletionQueue,
   updateMediaDeletionItem,
   loadSubmissions,
