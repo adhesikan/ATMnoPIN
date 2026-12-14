@@ -11,6 +11,8 @@
 name: Web tests
 
 on:
+  push: # TEMPORARY: release-readiness proof run; removed in the next commit
+    branches: [feature/mobile-phase1]
   workflow_dispatch:
   pull_request:
     branches: [main]
