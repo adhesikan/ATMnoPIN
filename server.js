@@ -787,6 +787,8 @@ const AUTH_RATE_LIMITS = {
   community_post_user: { limit: 10, windowMs: 60 * 60 * 1000 }, // successful Community posts
   community_reply_user: { limit: 30, windowMs: 60 * 60 * 1000 }, // successful Community replies
   community_like_user: { limit: 120, windowMs: 60 * 60 * 1000 }, // like/unlike toggles
+  admin_login_ip: { limit: 10, windowMs: 15 * 60 * 1000 }, // failed /admin logins per client IP
+  admin_login_global: { limit: 50, windowMs: 60 * 60 * 1000 }, // failed /admin logins across all clients
 };
 const authRateBuckets = new Map();
 
@@ -4798,6 +4800,21 @@ async function loadVisitorLog(limit = 500) {
     }
   } catch { }
   return { rows: [], total: 0 };
+}
+
+// Public files the static fallback may serve: root-level pages/images plus the
+// named client scripts, and /uploads/*. Everything else in the app directory
+// (server source, package files, data/, scripts/, node_modules/, mobile/,
+// dotfiles, docs) is never served. (/app-shell.js is listed for the mobile
+// branch; it does not exist on main and simply 404s.)
+const PUBLIC_STATIC_EXTENSIONS = new Set(['.html', '.css', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp']);
+const PUBLIC_STATIC_SCRIPTS = new Set(['/account-nav.js', '/visitor-tracker.js', '/app-shell.js']);
+function isPublicStaticPath(urlPath) {
+  if (typeof urlPath !== 'string' || !urlPath.startsWith('/') || urlPath.includes('\\') || urlPath.includes('..')) return false;
+  if (PUBLIC_STATIC_SCRIPTS.has(urlPath)) return true;
+  const ext = path.extname(urlPath).toLowerCase();
+  if (/^\/uploads\/[\w.-]+$/.test(urlPath)) return PUBLIC_STATIC_EXTENSIONS.has(ext) && ext !== '.html' && ext !== '.svg';
+  return /^\/[\w-][\w.-]*$/.test(urlPath) && PUBLIC_STATIC_EXTENSIONS.has(ext);
 }
 
 function logPageVisit(req, pathname) {
@@ -9691,9 +9708,17 @@ function verifyAdmin(req) {
   return session;
 }
 
+// Constant-time comparison (both sides hashed to equal-length digests first).
+function safeEqualString(a, b) {
+  const da = crypto.createHash('sha256').update(String(a)).digest();
+  const db = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(da, db);
+}
+
 function checkPassword(password) {
-  if (ADMIN_PASSWORD_HASH) return hash(password) === ADMIN_PASSWORD_HASH;
-  if (ADMIN_PASSWORD) return password === ADMIN_PASSWORD;
+  if (typeof password !== 'string' || !password) return false;
+  if (ADMIN_PASSWORD_HASH) return safeEqualString(hash(password), ADMIN_PASSWORD_HASH);
+  if (ADMIN_PASSWORD) return safeEqualString(password, ADMIN_PASSWORD);
   return false;
 }
 
@@ -12124,13 +12149,26 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/admin/login' && req.method === 'POST') {
     try {
+      // Brute-force protection: failed attempts are limited per client IP and
+      // globally (the global cap also covers spoofed X-Forwarded-For values).
+      const loginIp = getAuthClientIp(req);
+      if (!authRateAllowed('admin_login_ip', loginIp) || !authRateAllowed('admin_login_global', 'all')) {
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '900', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ error: 'Too many failed sign-in attempts. Try again later.' }));
+        return;
+      }
       const body = await parseJsonBody(req);
       if (!body.email || !body.password) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Email and password are required.' }));
         return;
       }
-      if (body.email !== ADMIN_EMAIL || !checkPassword(body.password)) {
+      const emailOk = !!ADMIN_EMAIL && safeEqualString(String(body.email), ADMIN_EMAIL);
+      const passwordOk = checkPassword(body.password);
+      if (!emailOk || !passwordOk) {
+        authRateRecord('admin_login_ip', loginIp);
+        authRateRecord('admin_login_global', 'all');
+        console.warn('[admin] failed sign-in attempt');
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Invalid admin credentials.' }));
         return;
@@ -13709,6 +13747,11 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
   }
 
   const urlPath = pathname === '/' ? '/index.html' : pathname;
+  if (!isPublicStaticPath(urlPath)) {
+    res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(renderLayout('Not found', `<section class="card"><h1>Not found</h1><p class="body-text">The page you requested is not available.</p></section>`));
+    return;
+  }
   const filePath = path.join(__dirname, urlPath);
   const ext = path.extname(filePath).toLowerCase();
   const contentType = mimeTypes[ext] || 'application/octet-stream';
@@ -13774,6 +13817,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  isPublicStaticPath,
+  checkPassword,
   initializeDatabase,
   safeLocalNextPath,
   USER_SESSION_COOKIE,
