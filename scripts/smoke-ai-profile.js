@@ -97,6 +97,8 @@ function request(method, urlPath, { cookie, body, rawBody, contentType, ip } = {
 
 async function makeUser(email, { verified = true, username = null, display_name = '' } = {}) {
   const user = await app.createUser({ email, username, display_name, trust_level: verified ? 'verified' : 'new', email_verified_at: verified ? new Date().toISOString() : null });
+  // Accounts with a @username have accepted the current 21+/Terms (set at /account/setup).
+  if (user.username) await app.recordUserTermsAcceptance(user.id);
   const token = app.createSessionToken();
   await app.createUserSession({ userId: user.id, tokenHash: app.hashAuthToken(token) });
   return { user, cookie: `${app.USER_SESSION_COOKIE}=${token}` };

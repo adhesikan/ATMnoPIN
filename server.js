@@ -241,6 +241,45 @@ async function initializeDatabase() {
         created_at TEXT NOT NULL,
         PRIMARY KEY (blocker_user_id, blocked_user_id)
       );
+      CREATE TABLE IF NOT EXISTS user_terms_acceptance (
+        user_id TEXT PRIMARY KEY,
+        terms_version TEXT NOT NULL,
+        accepted_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS media_deletion_queue (
+        id TEXT PRIMARY KEY,
+        url TEXT NOT NULL UNIQUE,
+        storage TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        next_attempt_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_media_deletion_due ON media_deletion_queue (status, next_attempt_at);
+      CREATE TABLE IF NOT EXISTS player_submission_tombstones (
+        id TEXT PRIMARY KEY,
+        deleted_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS review_accounts (
+        user_id TEXT PRIMARY KEY,
+        label TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS review_passes (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        pass_hash TEXT NOT NULL UNIQUE,
+        label TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        last_used_at TEXT,
+        use_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_review_passes_user ON review_passes (user_id);
     `);
     return;
   }
@@ -421,6 +460,45 @@ async function initializeDatabase() {
         created_at TIMESTAMPTZ NOT NULL,
         PRIMARY KEY (blocker_user_id, blocked_user_id)
       );
+      CREATE TABLE IF NOT EXISTS user_terms_acceptance (
+        user_id TEXT PRIMARY KEY,
+        terms_version TEXT NOT NULL,
+        accepted_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS media_deletion_queue (
+        id TEXT PRIMARY KEY,
+        url TEXT NOT NULL UNIQUE,
+        storage TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        next_attempt_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_media_deletion_due ON media_deletion_queue (status, next_attempt_at);
+      CREATE TABLE IF NOT EXISTS player_submission_tombstones (
+        id TEXT PRIMARY KEY,
+        deleted_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS review_accounts (
+        user_id TEXT PRIMARY KEY,
+        label TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS review_passes (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        pass_hash TEXT NOT NULL UNIQUE,
+        label TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        revoked_at TIMESTAMPTZ,
+        last_used_at TIMESTAMPTZ,
+        use_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_review_passes_user ON review_passes (user_id);
     `);
   }
 }
@@ -811,6 +889,8 @@ async function getCurrentUser(req) {
     if (!isUserSessionActive(session)) return null;
     const user = await getUserById(session.user_id);
     if (!user || user.status !== 'active') return null;
+    // Accepted 21+/Terms version (null = never accepted the current terms).
+    try { user.terms_version = await getUserTermsVersion(user.id); } catch { user.terms_version = null; }
     return user;
   } catch (err) {
     console.error('[auth] session lookup failed:', err && err.code ? err.code : 'error');
@@ -838,6 +918,7 @@ const AUTH_RATE_LIMITS = {
   community_report_user: { limit: 20, windowMs: 60 * 60 * 1000 }, // content reports filed
   community_block_user: { limit: 60, windowMs: 60 * 60 * 1000 }, // block/unblock changes
   account_delete_ip: { limit: 10, windowMs: 60 * 60 * 1000 }, // account deletion attempts
+  ai_report_ip: { limit: 20, windowMs: 60 * 60 * 1000 }, // AI-output reports per client IP
   admin_login_ip: { limit: 10, windowMs: 15 * 60 * 1000 }, // failed /admin logins per client IP
   admin_login_global: { limit: 50, windowMs: 60 * 60 * 1000 }, // failed /admin logins across all clients
 };
@@ -1559,6 +1640,70 @@ async function adminSoftDeleteCommunityRow(table, id, notFoundCode, notFoundMess
 const AI_PROVIDER_DISCLOSURE = 'Uses OpenAI: when you tap this, the text you entered is sent to OpenAI, a third-party AI service, to generate it. We don\'t send your email address.';
 const AI_PROVIDER_DISCLOSURE_HTML = `<p class="small ai-provider-note" style="color:var(--gray);font-size:.66rem;margin-top:.45rem;line-height:1.5;text-transform:none;letter-spacing:0;">${AI_PROVIDER_DISCLOSURE} <a href="/privacy#ai">Privacy Policy</a></p>`;
 
+// Explicit OpenAI data-sharing consent (App Store 5.1.2(i)). Every user-facing
+// AI action needs a ticked checkbox; the server rejects calls without
+// ai_consent: true and logs each consent (consent_log, ai_openai_sharing).
+const AI_CONSENT_VERSION = '2026-12';
+function renderAIConsentCheckbox(id, what) {
+  return `<label class="ai-consent" style="display:flex;gap:.5rem;align-items:flex-start;margin-top:.55rem;font-size:.68rem;line-height:1.5;color:var(--gray);text-transform:none;letter-spacing:0;cursor:pointer;"><input type="checkbox" id="${escapeHtml(id)}" data-ai-consent style="margin-top:.15rem;accent-color:var(--green);flex:none;" /><span>I agree that ${escapeHtml(what)} is sent to <strong>OpenAI</strong>, a third-party AI service, to generate this. My email address is not sent. <a href="/privacy#ai" target="_blank" rel="noopener" style="color:var(--green);">Privacy Policy</a></span></label>`;
+}
+function aiConsentGiven(body) {
+  return !!body && body.ai_consent === true;
+}
+const AI_CONSENT_REQUIRED_ERROR = 'Please tick the box to agree to send this to OpenAI before using AI.';
+function logAIConsent(req, { emailAddress = '', pageUrl = '', sourceFeature = '' } = {}) {
+  const ip = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || '';
+  logConsent([{ accepted: true, consentType: 'ai_openai_sharing', consentVersion: AI_CONSENT_VERSION }], {
+    ipAddress: ip.replace(/^::ffff:/, ''), emailAddress, userAgent: String(req.headers['user-agent'] || '').slice(0, 300), pageUrl, sourceFeature,
+  }).catch(() => console.error('[ai] consent log failed'));
+}
+
+// In-app reporting of AI-generated drafts (Google Play AI-generated content
+// policy). Reports land in the admin Reports queue as target_type 'ai_output'.
+const AI_REPORT_FEATURES = {
+  ai_profile_draft: 'AI profile draft',
+  wildlife_alter_ego: 'Wildlife alter ego',
+  ai_personality: 'AI poker personality',
+  ai_chronicle: 'AI chronicle rewrite',
+  rail_rewrite: 'Rail AI rewrite',
+};
+function renderAIReportButton(feature, targetSelector) {
+  return `<button type="button" class="ai-report-btn" data-ai-report="${escapeHtml(feature)}" data-ai-report-target="${escapeHtml(targetSelector)}" style="background:none;border:none;color:var(--gray);font:inherit;font-size:.66rem;text-decoration:underline;cursor:pointer;padding:.3rem 0;text-transform:none;letter-spacing:0;">&#x2691; Report AI result</button>`;
+}
+const AI_REPORT_SCRIPT = `<script>
+(function () {
+  if (window.__atmAIReport) return; window.__atmAIReport = true;
+  document.addEventListener('click', function (e) {
+    var b = e.target && e.target.closest ? e.target.closest('[data-ai-report]') : null;
+    if (!b) return;
+    e.preventDefault();
+    var t = document.querySelector(b.getAttribute('data-ai-report-target'));
+    var text = t ? ((t.tagName === 'TEXTAREA' || t.tagName === 'INPUT') ? t.value : t.innerText) : '';
+    text = String(text || '').trim();
+    if (!text) { alert('There is no AI result to report yet.'); return; }
+    var why = window.prompt('Report this AI-generated content to our moderators. What is wrong with it? (optional)', '');
+    if (why === null) return;
+    fetch('/api/ai/report', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feature: b.getAttribute('data-ai-report'), content: text.slice(0, 4000), details: String(why).slice(0, 500) }) })
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) {
+        alert(r.ok ? 'Thanks. Our moderators review reports within 24 hours.' : (d.error || 'Could not send the report. Please try again.'));
+      }); })
+      .catch(function () { alert('Network error. Please try again.'); });
+  });
+})();
+</script>`;
+
+async function createAIOutputReport({ reporterId, feature, content, details = '' }) {
+  if (!Object.prototype.hasOwnProperty.call(AI_REPORT_FEATURES, feature)) throw identityError('REPORT_INVALID_TARGET', 'That cannot be reported.');
+  const payload = JSON.stringify({ feature, excerpt: String(content).slice(0, 4000), note: String(details || '').slice(0, CONTENT_REPORT_DETAILS_MAX) });
+  const id = crypto.randomUUID();
+  await identityRun(...communitySql(
+    'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ), [id, String(reporterId), 'ai_output', id, null, 'ai_output', payload, 'open', new Date().toISOString()]);
+  return { created: true, id };
+}
+
 const CONTENT_REPORT_REASONS = {
   spam: 'Spam or scam',
   harassment: 'Harassment or bullying',
@@ -1568,6 +1713,7 @@ const CONTENT_REPORT_REASONS = {
   personal_info: 'Shares private information',
   illegal: 'Illegal activity or cheating',
   other: 'Something else',
+  ai_output: 'AI-generated content',
 };
 const CONTENT_REPORT_TARGETS = ['community_post', 'community_reply', 'player_profile'];
 const CONTENT_REPORT_DETAILS_MAX = 500;
@@ -1662,6 +1808,11 @@ async function listOpenContentReports(limit = 100) {
         [g.target_id]
       );
       if (t) preview = { body: `${t.nickname || t.name || ''}${t.bio ? ' — ' + String(t.bio).slice(0, 300) : ''}`, author_username: null, public_url: t.status === 'approved' && t.slug ? `/players/${t.slug}` : null, removed: t.status !== 'approved' };
+    } else if (g.target_type === 'ai_output') {
+      let d = {};
+      try { d = JSON.parse((reports[0] && reports[0].details) || '{}'); } catch {}
+      preview = { body: String(d.excerpt || '').slice(0, 1500), author_username: null, public_url: null, removed: false, feature: AI_REPORT_FEATURES[d.feature] || d.feature || 'AI output' };
+      reports.forEach((r) => { try { r.details = JSON.parse(r.details || '{}').note || ''; } catch { r.details = ''; } });
     }
     out.push({
       target_type: g.target_type,
@@ -1680,7 +1831,9 @@ async function listOpenContentReports(limit = 100) {
 // to 'rejected' so they leave the Community Wall + /players page), then closes
 // every open report on that target. action 'dismiss': closes them, no change.
 async function resolveContentReports(targetType, targetId, action) {
-  if (!CONTENT_REPORT_TARGETS.includes(targetType)) throw identityError('REPORT_INVALID_TARGET', 'Invalid report target.');
+  if (!CONTENT_REPORT_TARGETS.includes(targetType) && targetType !== 'ai_output') throw identityError('REPORT_INVALID_TARGET', 'Invalid report target.');
+  // AI drafts are never stored, so there is nothing to remove: both actions close the report.
+  if (targetType === 'ai_output' && action === 'remove') action = 'dismiss';
   if (action !== 'remove' && action !== 'dismiss') throw identityError('REPORT_INVALID_ACTION', 'Invalid action.');
   const id = String(targetId || '');
   if (action === 'remove') {
@@ -5679,7 +5832,7 @@ function renderAdminReportsPanel() {
     (function () {
       function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
       function when(iso) { var d = new Date(iso); return isNaN(d) ? esc(iso) : d.toLocaleString(); }
-      var labels = { community_post: 'Fish Tank post', community_reply: 'Fish Tank reply', player_profile: 'Poker Profile' };
+      var labels = { community_post: 'Fish Tank post', community_reply: 'Fish Tank reply', player_profile: 'Poker Profile', ai_output: 'AI-generated draft' };
       function api(url, body) {
         var opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' } : { credentials: 'same-origin' };
         return fetch(url, opts).then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok || !d || d.ok === false) throw new Error((d && d.error) || ('Request failed (' + r.status + ')')); return d; }); });
@@ -5698,7 +5851,8 @@ function renderAdminReportsPanel() {
               + '<div class="aa-card-head"><span class="aa-badge">' + esc(labels[it.target_type] || it.target_type) + '</span><span class="aa-handle">' + (t.author_username ? '@' + esc(t.author_username) : '') + '</span><span class="aa-muted">' + esc(it.report_count) + ' report(s) · last ' + when(it.last_reported_at) + '</span>' + (t.removed ? '<span class="aa-badge is-muted">already hidden</span>' : '') + '</div>'
               + '<div class="aa-item"><p>' + esc(t.body || '(content unavailable)') + '</p>' + (t.public_url ? '<a href="' + esc(t.public_url) + '" target="_blank" rel="noopener">Open ↗</a>' : '') + '</div>'
               + '<div class="aa-meta">' + (it.reports || []).map(function (r) { return '<span><strong>' + esc(r.reason_label) + '</strong>' + (r.details ? ': ' + esc(r.details) : '') + (r.reporter_username ? ' (@' + esc(r.reporter_username) + ')' : '') + '</span>'; }).join('') + '</div>'
-              + '<div class="aa-row"><button type="button" data-rp="remove" data-i="' + i + '">Remove content</button><button type="button" class="secondary" data-rp="dismiss" data-i="' + i + '">Dismiss</button></div></div>';
+              + (it.target_type === 'ai_output' ? '<p class="aa-muted">' + esc(t.feature || '') + ': AI drafts are not stored or published. Review the excerpt; if the AI output is harmful, tighten the prompt or disable the feature.</p>' : '')
+              + '<div class="aa-row">' + (it.target_type === 'ai_output' ? '' : '<button type="button" data-rp="remove" data-i="' + i + '">Remove content</button>') + '<button type="button" class="secondary" data-rp="dismiss" data-i="' + i + '">' + (it.target_type === 'ai_output' ? 'Mark reviewed' : 'Dismiss') + '</button></div></div>';
           }).join('');
           list.querySelectorAll('[data-rp]').forEach(function (b) {
             b.addEventListener('click', function () {
@@ -7235,7 +7389,9 @@ function renderRailPage(posts, total, page, filters, isAdmin = false) {
           <button type="submit" class="rail-submit-btn" id="railSubmitBtn">Post to The Rail</button>
           <button type="button" class="rail-cancel-btn" onclick="railCloseComposer()">Cancel</button>
         </div>
-        ${AI_PROVIDER_DISCLOSURE_HTML.replace('when you tap this', 'when you tap Rewrite with ATM AI')}
+        ${isAdmin ? '' : renderAIConsentCheckbox('railAIConsent', 'the story I typed')}
+        ${isAdmin ? '' : `<div id="railAIReport" style="display:none;">${renderAIReportButton('rail_rewrite', '#railPostForm [name="content"]')}</div>`}
+        ${isAdmin ? '' : AI_REPORT_SCRIPT}
       </form>
     </div>
 
@@ -7280,17 +7436,20 @@ function railAgeConfirm() {
 async function railAIRewrite() {
   var content = document.querySelector('#railPostForm [name="content"]').value.trim();
   if (!content) { alert('Write your story first, then let ATM AI improve it.'); return; }
+  var consentEl = document.getElementById('railAIConsent');
+  if (consentEl && !consentEl.checked) { alert('Please tick the box to agree to send your story to OpenAI first.'); return; }
   var tone = document.getElementById('railAITone').value;
   var btn = document.getElementById('railAIBtn');
   btn.disabled = true; btn.textContent = '\\u2736 Rewriting…';
   try {
     var r = await fetch('/api/rail/ai-rewrite', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: content, tone: tone })
+      body: JSON.stringify({ content: content, tone: tone, ai_consent: true })
     });
     var d = await r.json();
     if (d.rewritten) {
       document.querySelector('#railPostForm [name="content"]').value = d.rewritten;
+      var rep = document.getElementById('railAIReport'); if (rep) rep.style.display = 'block';
     } else {
       alert('AI rewrite unavailable: ' + (d.error || 'try again shortly'));
     }
@@ -7827,13 +7986,14 @@ async function railEditAIRewrite() {
   var contentEl = document.getElementById('reContent');
   var content = contentEl.value.trim();
   if (!content) { alert('Add some content first, then let ATM AI improve it.'); return; }
+  if (!window.confirm('This sends the post text to OpenAI (a third-party AI service) to rewrite it. Continue?')) return;
   var tone = document.getElementById('reAITone').value;
   var btn = document.getElementById('reAIBtn');
   btn.disabled = true; btn.textContent = '\\u2736 Rewriting…';
   try {
     var r = await fetch('/api/rail/ai-rewrite', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: content, tone: tone })
+      body: JSON.stringify({ content: content, tone: tone, ai_consent: true })
     });
     var d = await r.json();
     if (d.rewritten) {
@@ -9331,10 +9491,12 @@ function renderProfileSetupPage(profile) {
             <button class="ps-save-btn" id="aiGenBtn" onclick="psGenerateAI(this)">${aiP ? 'Regenerate Personality' : 'Generate My AI Poker Personality ✨'}</button>
             <span class="ps-saved-msg" id="aiGenMsg"></span>
           </div>
-          ${AI_PROVIDER_DISCLOSURE_HTML}
+          ${renderAIConsentCheckbox('aiGenConsent', 'my profile details (name, nickname, hometown, casino, game, style and stories)')}
+          ${aiP ? renderAIReportButton('ai_personality', '.ai-box') : ''}
           <p class="small" style="color:#555;margin-top:.5rem;">Limited to 5 generations per day.</p>`}
         </div>
       </div>
+      ${AI_REPORT_SCRIPT}
       <!-- Section 5: AI Chronicle Submission -->
       <div class="ps-section" id="chronicleSection">
         <div class="ps-section-hdr" onclick="this.nextElementSibling.classList.toggle('open')">
@@ -9365,9 +9527,10 @@ function renderProfileSetupPage(profile) {
               <button type="button" class="ps-save-btn" id="chronicleBtn" onclick="psSubmitChronicle(this)">Generate AI Rewrites ✨</button>
               <span class="ps-saved-msg" id="chronicleMsg"></span>
             </div>
-            ${AI_PROVIDER_DISCLOSURE_HTML}
+            ${renderAIConsentCheckbox('chronicleConsent', 'my story and my nickname or name')}
           </form>
-          <div id="rewriteResults" style="display:none;margin-top:1rem;"></div>`}
+          <div id="rewriteResults" style="display:none;margin-top:1rem;"></div>
+          <div id="rewriteReport" style="display:none;">${renderAIReportButton('ai_chronicle', '#rewriteResults')}</div>`}
         </div>
       </div>
       <!-- Section 6: Submit for Review -->
@@ -9418,7 +9581,7 @@ function renderProfileSetupPage(profile) {
                 + '<button class="ps-save-btn" id="aiGenBtn" onclick="psGenerateAI(this)">Generate My AI Poker Personality ✨</button>'
                 + '<span class="ps-saved-msg" id="aiGenMsg"></span>'
                 + '</div>'
-                + ${inlineScriptJson(AI_PROVIDER_DISCLOSURE_HTML)}
+                + ${inlineScriptJson(renderAIConsentCheckbox('aiGenConsent', 'my profile details (name, nickname, hometown, casino, game, style and stories)'))}
                 + '<p class="small" style="color:#555;margin-top:.5rem;">Limited to 5 generations per day.</p>'
               );
             }
@@ -9487,6 +9650,8 @@ function renderProfileSetupPage(profile) {
       };
 
       window.psGenerateAI = async function(btn) {
+        var consentEl = document.getElementById('aiGenConsent');
+        if (!consentEl || !consentEl.checked) { alert('Please tick the box to agree to send your profile details to OpenAI first.'); return; }
         var origText = btn.textContent;
         btn.disabled = true; btn.textContent = 'Generating...';
         var msgEl = document.getElementById('aiGenMsg');
@@ -9494,7 +9659,7 @@ function renderProfileSetupPage(profile) {
         if (msgEl) { msgEl.textContent = ''; msgEl.classList.remove('show'); }
         if (errBox) errBox.style.display = 'none';
         try {
-          var r = await fetch('/api/profile/' + TOKEN + '/ai-personality', { method: 'POST' });
+          var r = await fetch('/api/profile/' + TOKEN + '/ai-personality', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ai_consent: true }) });
           var d = await r.json();
           if (!r.ok) throw new Error(d.error || 'Generation failed');
           if (msgEl) { msgEl.textContent = 'Generated! Pending admin review.'; msgEl.style.color = 'var(--green)'; msgEl.classList.add('show'); }
@@ -9534,6 +9699,8 @@ function renderProfileSetupPage(profile) {
         var storyType = form.querySelector('[name=story_type]').value;
         var rawText = form.querySelector('[name=raw_text]').value.trim();
         if (!rawText || rawText.length < 30) { alert('Please write at least a brief story (30+ characters).'); return; }
+        var chronConsent = document.getElementById('chronicleConsent');
+        if (!chronConsent || !chronConsent.checked) { alert('Please tick the box to agree to send your story to OpenAI first.'); return; }
         btn.disabled = true; btn.textContent = 'Generating Rewrites...';
         var msgEl = document.getElementById('chronicleMsg');
         msgEl.textContent = ''; msgEl.classList.remove('show');
@@ -9541,11 +9708,12 @@ function renderProfileSetupPage(profile) {
           var r = await fetch('/api/profile/' + TOKEN + '/ai-chronicle', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ story_type: storyType, raw_text: rawText }),
+            body: JSON.stringify({ story_type: storyType, raw_text: rawText, ai_consent: true }),
           });
           var d = await r.json();
           if (!r.ok) throw new Error(d.error || 'Generation failed');
           msgEl.textContent = 'Rewrites ready! Pick your favorite.';
+          var rr = document.getElementById('rewriteReport'); if (rr) rr.style.display = 'block';
           msgEl.style.color = 'var(--green)';
           msgEl.classList.add('show');
           showRewrites(d.chronicle_id, d.rewrites, form);
@@ -10625,6 +10793,36 @@ async function requireVerifiedUserJson(req, res) {
 
 const ACCOUNT_TERMS_VERSION = '2026-12';
 
+// 21+ / Terms / Community Guidelines acceptance per account. New accounts
+// accept at @username setup; accounts created before 2026-12 (or before a
+// future terms version) accept once at /account/terms before they can post,
+// reply, like or publish a Poker Profile. Reports and blocks stay available.
+async function getUserTermsVersion(userId) {
+  const row = await identityGet(
+    'SELECT terms_version FROM user_terms_acceptance WHERE user_id = $1',
+    'SELECT terms_version FROM user_terms_acceptance WHERE user_id = ?',
+    [String(userId)]
+  );
+  return row ? row.terms_version : null;
+}
+
+async function recordUserTermsAcceptance(userId, version = ACCOUNT_TERMS_VERSION) {
+  const now = new Date().toISOString();
+  await identityRun(
+    'INSERT INTO user_terms_acceptance (user_id, terms_version, accepted_at) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO UPDATE SET terms_version = EXCLUDED.terms_version, accepted_at = EXCLUDED.accepted_at',
+    'INSERT INTO user_terms_acceptance (user_id, terms_version, accepted_at) VALUES (?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET terms_version = excluded.terms_version, accepted_at = excluded.accepted_at',
+    [String(userId), version, now]
+  );
+}
+
+function userHasCurrentTerms(user) {
+  return !!user && user.terms_version === ACCOUNT_TERMS_VERSION;
+}
+
+function termsUrlFor(next) {
+  return `/account/terms?next=${encodeURIComponent(safeLocalNextPath(next) || '/community')}`;
+}
+
 const AUTH_PAGE_HEAD = `<meta name="robots" content="noindex" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Mono:wght@400;500&family=DM+Serif+Display&display=swap" rel="stylesheet" />
@@ -10966,6 +11164,44 @@ function renderAccountAvatarSection(avatarState, wildlife) {
       </div>`;
 }
 
+function renderTermsAcceptancePage(next) {
+  return renderLayout('Updated Terms | ATMwithNoPIN', `
+  <section class="atm-auth">
+    <div class="atm-auth-card">
+      <p class="eyebrow">ATM Account</p>
+      <h1>UPDATED TERMS</h1>
+      <p>We've updated our Terms of Service, Community Guidelines and Privacy Policy for the ATM with No PIN apps. Please review them and confirm to keep posting, replying and liking.</p>
+      <ul class="atm-del-list">
+        <li>You must be 21 or older to have an ATM account.</li>
+        <li>Zero tolerance for abusive content or users: you can report content and block accounts, and we review reports within 24 hours.</li>
+        <li>AI features send what you type to OpenAI only after you agree each time you use them.</li>
+      </ul>
+      <form id="termsForm" novalidate>
+        <label class="atm-terms"><input type="checkbox" id="acceptTerms" required /><span>I'm 21 or older and I agree to the <a href="/terms" target="_blank" rel="noopener">Terms of Service</a>, <a href="/community-guidelines" target="_blank" rel="noopener">Community Guidelines</a> (zero tolerance for abusive content or users) and <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span></label>
+        <button class="atm-btn" type="submit" id="termsBtn">ACCEPT &amp; CONTINUE</button>
+      </form>
+      <a class="atm-btn atm-btn-ghost" href="/account">NOT NOW</a>
+    </div>
+    <p class="atm-status" id="authStatus" role="status" aria-live="polite"></p>
+  </section>
+  ${AUTH_CLIENT_SCRIPT}
+  <script>
+  (function () {
+    var NEXT = ${inlineScriptJson(next)};
+    document.getElementById('termsForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (!document.getElementById('acceptTerms').checked) { atmSay('Please confirm you are 21+ and accept the Terms to continue.'); return; }
+      var btn = document.getElementById('termsBtn');
+      btn.disabled = true;
+      atmPost('/api/account/accept-terms', { accept_terms: true }).then(function (res) {
+        if (!res.ok) { btn.disabled = false; atmSay(res.data.error || 'Could not save. Please try again.'); return; }
+        window.location.href = NEXT;
+      }).catch(function () { btn.disabled = false; atmSay('Network error. Please try again.'); });
+    });
+  })();
+  </script>`, AUTH_PAGE_HEAD);
+}
+
 function renderAccountDeletePage(user) {
   const what = `<ul class="atm-del-list">
         <li>Your ATM account, @username, display name, email address and avatar choice</li>
@@ -11050,6 +11286,7 @@ function renderAccountPage(user, linkedProfile, candidates, avatarState = null, 
     <div class="atm-auth-card">
       <p class="eyebrow">Signed in</p>
       <h1>MY ATM</h1>
+      ${user.username_normalized && !userHasCurrentTerms(user) ? `<div class="atm-blocked" role="note"><p><strong>Updated Terms:</strong> confirm you're 21+ and accept the updated Terms to keep posting.</p><a class="atm-btn" href="${escapeHtml(termsUrlFor('/account'))}">REVIEW &amp; ACCEPT</a></div>` : ''}
       <div class="atm-handle">@${escapeHtml(user.username || '')}</div>
       <p>${escapeHtml(user.display_name || '')}</p>
       <p><span class="atm-verified">✓ Verified email</span><span class="muted">${escapeHtml(user.email)}</span></p>
@@ -11351,6 +11588,7 @@ async function requireProfileCreatorJson(req, res) {
   const user = await requireVerifiedUserJson(req, res);
   if (!user) return null;
   if (!user.username_normalized) { sendAuthJson(res, 403, { error: 'Choose your @username first.' }); return null; }
+  if (!userHasCurrentTerms(user)) { sendAuthJson(res, 403, { error: 'Please accept the updated Terms first.', code: 'terms_required', setup_url: termsUrlFor('/ai-profile-generator') }); return null; }
   if (await getUserProfileLink(user.id)) { sendAuthJson(res, 409, { error: 'You already have a Poker Profile.' }); return null; }
   return user;
 }
@@ -11453,8 +11691,11 @@ function renderAIFirstProfilePage(species) {
       <p class="eyebrow">Draft — not saved yet</p>
       <h1>YOUR POKER PROFILE</h1>
       <div id="previewView">
+        <div id="aipPreviewFields">
         <div class="aip-nick" data-field="nickname"></div>
         ${previewRows.map(([k, lbl]) => `<div class="aip-row"><div class="aip-row-lbl">${lbl}</div><div class="aip-row-val" data-field="${k}"></div></div>`).join('')}
+        </div>
+        ${renderAIReportButton('ai_profile_draft', '#aipPreviewFields')}
         <button class="atm-btn" type="button" id="keepBtn">KEEP IT</button>
         <button class="atm-btn atm-btn-ghost" type="button" id="regenBtn">REGENERATE</button>
         <button class="atm-btn atm-btn-ghost" type="button" id="editBtn">EDIT</button>
@@ -11481,6 +11722,7 @@ function renderAIFirstProfilePage(species) {
         <div class="aip-row-lbl">Your alter ego</div>
         <div class="aip-alter-name" id="alterName"></div>
         <p id="alterWhy"></p>
+        ${renderAIReportButton('wildlife_alter_ego', '#alterWhy')}
         <button class="atm-btn" type="button" id="saveWithAlterBtn">SAVE MY PROFILE</button>
         <button class="atm-btn atm-btn-ghost" type="button" id="alterBackBtn">TRY ANOTHER</button>
       </div>
@@ -11497,6 +11739,7 @@ function renderAIFirstProfilePage(species) {
     <p class="atm-status" id="authStatus" role="status" aria-live="polite"></p>
   </section>
   ${AUTH_CLIENT_SCRIPT}
+  ${AI_REPORT_SCRIPT}
   <script>
   (function () {
     var HAS_SPECIES = ${species.length ? 'true' : 'false'};
@@ -11555,6 +11798,7 @@ function renderAIFirstProfilePage(species) {
     function matchAlterEgo(payload) {
       busy(true, payload.mode === 'surprise' ? 'Scanning the table for your species…' : 'Writing your field notes…');
       payload.profile = state.profile;
+      payload.permission = state.clues.permission === true;
       payload.nickname = state.clues.nickname; payload.game_type = state.clues.game_type;
       payload.playing_style = state.clues.playing_style; payload.player_clue = state.clues.player_clue;
       atmPost('/api/account/wildlife-alter-ego', payload).then(function (res) {
@@ -11600,7 +11844,7 @@ function renderAIFirstProfilePage(species) {
 async function handleAuthRoutes(req, res, pathname) {
   const isAuthPath = pathname.startsWith('/api/auth/') || pathname.startsWith('/api/account/')
     || pathname === '/login' || pathname === '/account' || pathname === '/account/setup' || pathname === '/account/profile' || pathname === '/account/profile-photo'
-    || pathname === '/account/delete';
+    || pathname === '/account/delete' || pathname === '/account/terms';
   if (!isAuthPath) return false;
   const method = req.method;
 
@@ -11752,6 +11996,7 @@ async function handleAuthRoutes(req, res, pathname) {
         sendAuthJson(res, 409, { error: 'Your @username is already set. Username changes are not available yet.' });
         return true;
       }
+      try { await recordUserTermsAcceptance(user.id); } catch (err) { console.error('[auth] terms acceptance save failed:', err && err.code ? err.code : 'error'); }
       logConsent([{ accepted: true, consentType: 'account_terms_age21', consentVersion: ACCOUNT_TERMS_VERSION }], {
         ipAddress: getAuthClientIp(req), emailAddress: user.email, userAgent: String(req.headers['user-agent'] || '').slice(0, 300),
         pageUrl: '/account/setup', sourceFeature: 'account_setup',
@@ -11853,6 +12098,7 @@ async function handleAuthRoutes(req, res, pathname) {
       return true;
     }
     const hit = authRateRecord('profile_ai_user', user.id); // reserved now; released only if the AI call fails
+    logAIConsent(req, { emailAddress: user.email, pageUrl: '/ai-profile-generator', sourceFeature: 'ai_profile_draft' });
     let profile;
     try {
       profile = await generatePokerProfileDraft(clues);
@@ -11874,6 +12120,7 @@ async function handleAuthRoutes(req, res, pathname) {
     if (!body) { sendAuthJson(res, 400, { error: 'Invalid request.' }); return true; }
     const mode = body.mode === 'surprise' || body.mode === 'choose' ? body.mode : '';
     if (!mode) { sendAuthJson(res, 400, { error: 'Invalid request.' }); return true; }
+    if (body.permission !== true) { sendAuthJson(res, 400, { error: AI_CONSENT_REQUIRED_ERROR, code: 'ai_consent_required' }); return true; }
     const { clues, error } = readPokerProfileClues(body);
     if (error) { sendAuthJson(res, 400, { error }); return true; }
     const draft = {};
@@ -11980,7 +12227,40 @@ async function handleAuthRoutes(req, res, pathname) {
     return true;
   }
 
+  if (pathname === '/api/account/accept-terms' && method === 'POST') {
+    const user = await requireVerifiedUserJson(req, res);
+    if (!user) return true;
+    if (!user.username_normalized) { sendAuthJson(res, 403, { error: 'Choose your @username first.', code: 'setup_required', setup_url: '/account/setup' }); return true; }
+    const body = await readAuthJsonBody(req);
+    if (!body || body.accept_terms !== true) {
+      sendAuthJson(res, 400, { error: 'Please confirm you are 21 or older and agree to the Terms and Community Guidelines.', code: 'terms_required' });
+      return true;
+    }
+    try {
+      await recordUserTermsAcceptance(user.id);
+      logConsent([{ accepted: true, consentType: 'account_terms_age21', consentVersion: ACCOUNT_TERMS_VERSION }], {
+        ipAddress: getAuthClientIp(req), emailAddress: user.email, userAgent: String(req.headers['user-agent'] || '').slice(0, 300),
+        pageUrl: '/account/terms', sourceFeature: 'terms_update',
+      }).catch(() => console.error('[auth] terms consent log failed'));
+      sendAuthJson(res, 200, { ok: true });
+    } catch (err) {
+      console.error('[auth] terms acceptance failed:', err && err.code ? err.code : 'error');
+      sendAuthJson(res, 500, { error: 'Could not save. Please try again.' });
+    }
+    return true;
+  }
+
   if (method !== 'GET' && method !== 'HEAD') return false;
+
+  if (pathname === '/account/terms') {
+    const next = getSafeNextFromReq(req) || '/community';
+    const user = await getCurrentUser(req);
+    if (!user || !user.email_verified_at) { sendAuthRedirect(res, `/login?next=${encodeURIComponent(`/account/terms?next=${next}`)}`); return true; }
+    if (!user.username_normalized) { sendAuthRedirect(res, `/account/setup?next=${encodeURIComponent(next)}`); return true; }
+    if (userHasCurrentTerms(user)) { sendAuthRedirect(res, next); return true; }
+    sendAuthHtml(res, renderTermsAcceptancePage(next));
+    return true;
+  }
 
   if (pathname === '/login') {
     const next = getSafeNextFromReq(req);
@@ -12102,13 +12382,20 @@ function readCommunityJsonBody(req) {
 // already returns null for suspended/banned users and dead sessions.
 function communityViewerState(user) {
   if (!user || user.status !== 'active' || !user.email_verified_at) return 'anon';
-  return user.username_normalized ? 'writer' : 'setup';
+  if (!user.username_normalized) return 'setup';
+  return userHasCurrentTerms(user) ? 'writer' : 'terms';
 }
 
 // Returns the user, or writes 401/403 JSON and returns null.
-async function requireCommunityWriterJson(req, res) {
+// allowPendingTerms: safety actions (report/block) stay available to signed-in
+// users who still have to accept the updated terms.
+async function requireCommunityWriterJson(req, res, { allowPendingTerms = false } = {}) {
   const user = await getCurrentUser(req);
   const state = communityViewerState(user);
+  if (state === 'terms' && !allowPendingTerms) {
+    sendAuthJson(res, 403, { error: 'Please confirm you are 21+ and accept the updated Terms and Community Guidelines.', code: 'terms_required', setup_url: termsUrlFor('/community') });
+    return null;
+  }
   if (state === 'anon') { sendAuthJson(res, 401, { error: 'Sign in to join the conversation.', code: 'auth_required', login_url: '/login?next=/community' }); return null; }
   if (state === 'setup') { sendAuthJson(res, 403, { error: 'Finish your account setup to join the conversation.', code: 'setup_required', setup_url: '/account/setup?next=/community' }); return null; }
   return user;
@@ -12440,6 +12727,13 @@ function renderCommunityPostCard(post, { detail = false, viewerUsername = '' } =
 }
 
 function renderCommunityInvite(state, next) {
+  if (state === 'terms') {
+    return `<div class="cm-box cm-invite">
+      <p class="cm-invite-title">One quick step.</p>
+      <p>Confirm you're 21+ and accept the updated Terms and Community Guidelines to post, reply and like.</p>
+      <div class="cm-row"><a class="cm-btn" href="${escapeHtml(termsUrlFor(next))}">Review &amp; Accept</a></div>
+    </div>`;
+  }
   if (state === 'setup') {
     return `<div class="cm-box cm-invite">
       <p class="cm-invite-title">Almost there.</p>
@@ -12563,7 +12857,7 @@ function communityServerError(res, where, err) {
 }
 
 async function handleCommunityRoutes(req, res, pathname) {
-  const isApi = pathname === '/api/community' || pathname.startsWith('/api/community/');
+  const isApi = pathname === '/api/community' || pathname.startsWith('/api/community/') || pathname === '/api/ai/report';
   const isPage = pathname === '/community' || pathname.startsWith('/community/');
   if (!isApi && !isPage) return false;
   const method = req.method;
@@ -12659,9 +12953,35 @@ async function handleCommunityRoutes(req, res, pathname) {
   }
 
   // ── Reports + blocks (UGC safety). Same writer gate as posting. ──
+  // Report an AI-generated draft (signed in or not: setup links and The Rail are anonymous).
+  if (pathname === '/api/ai/report' && method === 'POST') {
+    const ip = getAuthClientIp(req);
+    const parsedBody = await readCommunityJsonBody(req);
+    if (!parsedBody.body) { sendAuthJson(res, parsedBody.status, { error: parsedBody.status === 413 ? 'Report is too large.' : 'Invalid request.' }); return true; }
+    const b = parsedBody.body;
+    const feature = typeof b.feature === 'string' ? b.feature : '';
+    if (!Object.prototype.hasOwnProperty.call(AI_REPORT_FEATURES, feature)) { sendAuthJson(res, 400, { error: 'That cannot be reported.' }); return true; }
+    const content = typeof b.content === 'string' ? b.content.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim() : '';
+    if (!content) { sendAuthJson(res, 400, { error: 'There is no AI result to report.' }); return true; }
+    const details = cleanProfileText(b.details);
+    if (details.length > CONTENT_REPORT_DETAILS_MAX) { sendAuthJson(res, 400, { error: `Keep details to ${CONTENT_REPORT_DETAILS_MAX} characters or fewer.` }); return true; }
+    if (!authRateAllowed('ai_report_ip', ip)) { sendAuthJson(res, 429, { error: "You've sent a lot of reports. Try again later." }); return true; }
+    const hit = authRateRecord('ai_report_ip', ip);
+    try {
+      const viewer = await getCurrentUser(req);
+      const reporterId = viewer ? viewer.id : `anon:${crypto.createHash('sha256').update(`ai-report:${ip}`).digest('hex').slice(0, 24)}`;
+      await createAIOutputReport({ reporterId, feature, content, details });
+      sendAuthJson(res, 200, { ok: true, message: 'Thanks. Our moderators review reports within 24 hours.' });
+    } catch (err) {
+      authRateRelease('ai_report_ip', ip, hit);
+      communityServerError(res, 'ai-report', err);
+    }
+    return true;
+  }
+
   const reportMatch = pathname.match(/^\/api\/community\/(posts|replies|profiles)\/([^/]+)\/report$/);
   if (reportMatch && method === 'POST') {
-    const user = await requireCommunityWriterJson(req, res);
+    const user = await requireCommunityWriterJson(req, res, { allowPendingTerms: true });
     if (!user) return true;
     const parsedBody = await readCommunityJsonBody(req);
     if (!parsedBody.body) { sendAuthJson(res, parsedBody.status, { error: 'Invalid request.' }); return true; }
@@ -12687,7 +13007,7 @@ async function handleCommunityRoutes(req, res, pathname) {
 
   const blockMatch = pathname.match(/^\/api\/community\/users\/([^/]+)\/(block|unblock)$/);
   if (blockMatch && method === 'POST') {
-    const user = await requireCommunityWriterJson(req, res);
+    const user = await requireCommunityWriterJson(req, res, { allowPendingTerms: true });
     if (!user) return true;
     if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) { req.resume(); sendAuthJson(res, 400, { error: 'Invalid request.' }); return true; }
     req.resume();
@@ -12711,7 +13031,7 @@ async function handleCommunityRoutes(req, res, pathname) {
   }
 
   if (pathname === '/api/community/blocks' && method === 'GET') {
-    const user = await requireCommunityWriterJson(req, res);
+    const user = await requireCommunityWriterJson(req, res, { allowPendingTerms: true });
     if (!user) return true;
     try { sendAuthJson(res, 200, { ok: true, blocked: await listBlockedUsers(user.id) }); } catch (err) { communityServerError(res, 'blocks', err); }
     return true;
@@ -13210,6 +13530,13 @@ const server = http.createServer(async (req, res) => {
       const allSubs = await loadSubmissions();
       const sub = allSubs.find((s) => s.id === submissionId);
       if (!sub) { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Submission not found.' })); return; }
+      // Player data goes to OpenAI only if the player agreed (AI-first profiles
+      // consent at creation; setup-page AI consent stamps ai_consent_at).
+      if (!sub.ai_consent_at && sub.consent_source !== 'account_ai_profile') {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: "This player hasn't agreed to send their details to OpenAI, so AI generation is off for this profile. Write it manually or ask them to use the AI step on their profile page.", code: 'ai_consent_missing' }));
+        return;
+      }
 
       // Build context — intentionally omits email, IP, consent, location/city, admin_notes
       const ctx = [
@@ -13519,6 +13846,7 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
     const aiUser = await getCurrentUser(req);
     if (!aiUser || !aiUser.email_verified_at) { sendAuthRedirect(res, '/login?next=/ai-profile-generator'); return; }
     if (!aiUser.username_normalized) { sendAuthRedirect(res, '/account/setup?next=/ai-profile-generator'); return; }
+    if (!userHasCurrentTerms(aiUser)) { sendAuthRedirect(res, termsUrlFor('/ai-profile-generator')); return; }
     try {
       const link = await getUserProfileLink(aiUser.id);
       sendAuthHtml(res, link ? renderPokerProfileExistsPage() : renderAIFirstProfilePage(await getPublishedWildlifeForProfiles()));
@@ -13653,6 +13981,14 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
       res.end(JSON.stringify({ error: 'Daily limit reached (5 AI generations per day). Try again tomorrow.' }));
       return;
     }
+    let consentBody = {};
+    try { consentBody = await parseJsonBody(req); } catch { consentBody = {}; }
+    if (!aiConsentGiven(consentBody)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: AI_CONSENT_REQUIRED_ERROR, code: 'ai_consent_required' }));
+      return;
+    }
+    logAIConsent(req, { emailAddress: p.email || '', pageUrl: '/profile/setup', sourceFeature: 'ai_personality' });
     try {
       const context = [
         `Name: ${p.name || ''}${p.nickname ? ' (nicknamed "' + p.nickname + '")' : ''}`,
@@ -13688,7 +14024,7 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
         status: 'pending_review',
         generated_at: new Date().toISOString(),
       };
-      const updated = { ...all[idx], ai_personality: aiP, updated_at: new Date().toISOString() };
+      const updated = { ...all[idx], ai_personality: aiP, ai_consent_at: new Date().toISOString(), updated_at: new Date().toISOString() };
       updated.completion_score = computeCompletionScore(updated);
       all[idx] = updated;
       await saveSubmissions(all);
@@ -13720,6 +14056,12 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
     }
     try {
       const body = await parseJsonBody(req);
+      if (!aiConsentGiven(body)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: AI_CONSENT_REQUIRED_ERROR, code: 'ai_consent_required' }));
+        return;
+      }
+      logAIConsent(req, { emailAddress: all[idx].email || '', pageUrl: '/profile/setup', sourceFeature: 'ai_chronicle' });
       const storyType = String(body.story_type || 'Bad Beat').slice(0, 50);
       const rawText = String(body.raw_text || '').trim().slice(0, 2000);
       if (rawText.length < 30) throw new Error('Story is too short. Write at least a brief summary.');
@@ -13749,6 +14091,7 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
       };
       const updated = { ...all[idx] };
       updated.ai_chronicles = Array.isArray(updated.ai_chronicles) ? [...updated.ai_chronicles, chronicle] : [chronicle];
+      updated.ai_consent_at = new Date().toISOString();
       updated.updated_at = new Date().toISOString();
       all[idx] = updated;
       await saveSubmissions(all);
@@ -14074,6 +14417,12 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
       res.end(JSON.stringify({ error: 'No content provided.' }));
       return;
     }
+    if (!aiConsentGiven(body)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: AI_CONSENT_REQUIRED_ERROR, code: 'ai_consent_required' }));
+      return;
+    }
+    logAIConsent(req, { pageUrl: '/community-wall', sourceFeature: 'rail_rewrite' });
     const tone = Object.hasOwn(RAIL_AI_TONES, body.tone || '') ? body.tone : 'punchy';
     try {
       const rewritten = await callOpenAI(
@@ -14638,6 +14987,9 @@ module.exports = {
   unblockUser,
   listBlockedUsers,
   deleteUserAccount,
+  recordUserTermsAcceptance,
+  getUserTermsVersion,
+  ACCOUNT_TERMS_VERSION,
   isNativeAppRequest,
   isPublicStaticPath,
   NATIVE_APP_UA_MARKER,

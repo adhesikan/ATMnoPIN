@@ -83,6 +83,8 @@ function request(method, urlPath, { cookie, body, rawBody, contentType } = {}) {
 // Creates a user + live atm_session; returns { user, cookie, token, tokenHash }.
 async function makeUser(email, { username = null, display_name = '', verified = true, status = 'active' } = {}) {
   const user = await app.createUser({ email, username, display_name, status, email_verified_at: verified ? new Date().toISOString() : null });
+  // Accounts with a @username have accepted the current 21+/Terms (set at /account/setup).
+  if (user.username) await app.recordUserTermsAcceptance(user.id);
   const token = app.createSessionToken();
   const tokenHash = app.hashAuthToken(token);
   await app.createUserSession({ userId: user.id, tokenHash });

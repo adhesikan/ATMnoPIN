@@ -76,6 +76,8 @@ function request(method, urlPath, { cookie, body, ua = WEB_UA, contentType } = {
 
 async function makeUser(email, { username = null, display_name = '' } = {}) {
   const user = await app.createUser({ email, username, display_name, status: 'active', email_verified_at: new Date().toISOString() });
+  // Accounts with a @username have accepted the current 21+/Terms (set at /account/setup).
+  if (user.username) await app.recordUserTermsAcceptance(user.id);
   const token = app.createSessionToken();
   await app.createUserSession({ userId: user.id, tokenHash: app.hashAuthToken(token) });
   return { user, cookie: `${app.USER_SESSION_COOKIE}=${token}` };
@@ -336,7 +338,7 @@ async function main() {
   r = await request('POST', '/api/account/generate-poker-profile', { cookie: creator.cookie, body: { game_type: 'cash', playing_style: 'tight' } });
   check('AI generation without consent still rejected (400)', r.status === 400);
   r = await request('GET', '/rail');
-  check('Rail AI rewrite discloses OpenAI', r.text.includes('when you tap Rewrite with ATM AI, the text you entered is sent to OpenAI'));
+  check('Rail AI rewrite asks for explicit OpenAI consent', r.text.includes('id="railAIConsent"') && r.text.includes('the story I typed is sent to <strong>OpenAI</strong>'));
   r = await request('GET', '/privacy');
   check('privacy: apps, OpenAI section, no tracking in apps, deletion URL', r.text.includes('id="ai"') && r.text.includes('OpenAI') && r.text.includes('The apps do not run these analytics') && r.text.includes('/account/delete') && r.text.includes('21'));
   r = await request('GET', '/terms');

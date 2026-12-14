@@ -89,6 +89,8 @@ async function makeSession(userId) {
 
 async function makeUser(email, { username = null, display_name = '', verified = true } = {}) {
   const user = await app.createUser({ email, username, display_name, email_verified_at: verified ? new Date().toISOString() : null });
+  // Accounts with a @username have accepted the current 21+/Terms (set at /account/setup).
+  if (user.username) await app.recordUserTermsAcceptance(user.id);
   const s = await makeSession(user.id);
   return { user, ...s };
 }
