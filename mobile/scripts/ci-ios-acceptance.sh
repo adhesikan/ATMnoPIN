@@ -14,23 +14,25 @@ DEMO_SECONDS="${DEMO_SECONDS:-150}"
 mkdir -p "$OUT"
 ROOT="$(pwd)"
 
-# ── pick the runtime and devices ──
+# ── pick devices across every installed iOS runtime (newest first) ──
 rt_json=$(xcrun simctl list runtimes -j)
-runtime=$(echo "$rt_json" | jq -r '[.runtimes[] | select(.platform == "iOS" and .isAvailable)] | sort_by(.version | split(".") | map(tonumber)) | last | .identifier')
-runtime_ver=$(echo "$rt_json" | jq -r --arg r "$runtime" '.runtimes[] | select(.identifier == $r) | .version')
-supported=$(echo "$rt_json" | jq -r --arg r "$runtime" '.runtimes[] | select(.identifier == $r) | .supportedDeviceTypes[] | select(.productFamily == "iPhone") | "\(.identifier)\t\(.name)"')
-echo "Runtime: $runtime ($runtime_ver)"; echo "$supported" | cut -f2 | tr '\n' ',' ; echo
-pick() { # first preferred name the runtime supports
+catalog=$(echo "$rt_json" | jq -r '[.runtimes[] | select(.platform == "iOS" and .isAvailable)]
+  | sort_by(.version | split(".") | map(tonumber)) | reverse | .[]
+  | . as $r | .supportedDeviceTypes[] | select(.name | startswith("iPhone"))
+  | "\($r.identifier)\t\($r.version)\t\(.identifier)\t\(.name)"')
+echo "Available iPhone simulators (runtime, model):"; echo "$catalog" | awk -F'\t' '{print "  iOS " $2 ": " $4}'
+pick() { # first preferred model name, on the newest runtime that has it
   for n in "$@"; do
-    id=$(echo "$supported" | awk -F'\t' -v n="$n" '$2 == n { print $1; exit }')
-    if [ -n "$id" ]; then echo "$id	$n"; return; fi
+    hit=$(echo "$catalog" | awk -F'\t' -v n="$n" '$4 == n { print; exit }')
+    if [ -n "$hit" ]; then echo "$hit"; return; fi
   done
 }
-large=$(pick "iPhone 17 Pro" "iPhone 17" "iPhone 16 Pro" "iPhone 16")
-[ -n "$large" ] || large=$(echo "$supported" | grep -v -E 'SE|mini|e$' | tail -1)
-small=$(pick "iPhone SE (3rd generation)" "iPhone 13 mini" "iPhone 12 mini" "iPhone 16e" "iPhone 17e" "iPhone 16" "iPhone 17")
-echo "Large: $large"; echo "Small: $small"
-printf '{"runtime":"%s","large":"%s","small":"%s"}\n' "$runtime_ver" "$(echo "$large" | cut -f2)" "$(echo "$small" | cut -f2)" > "$OUT/devices.json"
+large=$(pick "iPhone 17 Pro" "iPhone 17" "iPhone 17 Pro Max" "iPhone 16 Pro" "iPhone 16" "iPhone Air")
+[ -n "$large" ] || large=$(echo "$catalog" | head -1)
+small=$(pick "iPhone SE (3rd generation)" "iPhone 13 mini" "iPhone 12 mini" "iPhone 16e" "iPhone 17e")
+echo "Large: $large"; echo "Small: ${small:-none}"
+jq -n --arg lr "$(echo "$large" | cut -f2)" --arg ln "$(echo "$large" | cut -f4)" --arg sr "$(echo "$small" | cut -f2)" --arg sn "$(echo "$small" | cut -f4)" \
+  '{large: $ln, large_runtime: $lr, small: $sn, small_runtime: $sr, runtime: $lr}' > "$OUT/devices.json"
 
 # Software keyboard on (no hardware keyboard), so keyboard behaviour is real.
 defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false || true
@@ -49,10 +51,10 @@ test -n "$xctestrun" || { echo "::error::no xctestrun"; exit 1; }
 bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP_PATH/Info.plist")
 
 overall=0
-run_device() { # label devicetype-id name small(0/1) record(0/1)
-  local label="$1" type="$2" name="$3" small="$4" record="$5"
+run_device() { # label runtime-id devicetype-id name small(0/1) record(0/1)
+  local label="$1" runtime="$2" type="$3" name="$4" small="$5" record="$6"
   echo "::group::$label ($name)"
-  local udid; udid=$(xcrun simctl create "ATM $label" "$type" "$runtime")
+  local udid; udid=$(xcrun simctl create "ATM $label" "$type" "$runtime") || { echo "::error::could not create $name"; overall=1; echo "::endgroup::"; return; }
   local log="$OUT/$label-server.log"
   CI_ACCEPTANCE=1 PORT=3000 REQUEST_LOG="$OUT/$label-requests.log" node "$ROOT/$APP_DIR/scripts/ci-synthetic-server.cjs" > "$log" 2>&1 &
   local spid=$!
@@ -90,8 +92,12 @@ run_device() { # label devicetype-id name small(0/1) record(0/1)
   echo "::endgroup::"
 }
 
-run_device large "$(echo "$large" | cut -f1)" "$(echo "$large" | cut -f2)" 0 1
-run_device small "$(echo "$small" | cut -f1)" "$(echo "$small" | cut -f2)" 1 0
+run_device large "$(echo "$large" | cut -f1)" "$(echo "$large" | cut -f3)" "$(echo "$large" | cut -f4)" 0 1
+if [ -n "$small" ]; then
+  run_device small "$(echo "$small" | cut -f1)" "$(echo "$small" | cut -f3)" "$(echo "$small" | cut -f4)" 1 0
+else
+  echo '{"id":"DEVICE-SMALL","name":"Small iPhone screen","status":"untested","detail":"no small iPhone model (SE, mini, 16e, 17e) on any installed simulator runtime","device":"small","seconds":0}' > "$OUT/small-results.jsonl"
+fi
 
 # xcresult bundles are large; keep them out of the screenshot artifact.
 mkdir -p "$RUNNER_TEMP/xcresults" && mv "$OUT"/*.xcresult "$RUNNER_TEMP/xcresults/" 2>/dev/null || true

@@ -110,6 +110,29 @@ final class AcceptanceTests: XCTestCase {
     tapAt(try point(sel, text: text))
   }
 
+  /// Real tap on a field, then real typing once the page confirms the field has
+  /// focus and the keyboard is up (typing without focus is fatal in XCUITest).
+  func typeInto(_ sel: String, _ text: String) throws {
+    let id = sel.hasPrefix("#") ? String(sel.dropFirst()) : ""
+    for attempt in 1...4 {
+      try tap(sel)
+      let end = Date().addingTimeInterval(4)
+      var focused = false
+      while Date() < end {
+        focused = jsBool("var a = document.activeElement; return !!a && (\(jsonString(id)) ? a.id === \(jsonString(id)) : a.matches(\(jsonString(sel))));")
+        if focused && app.keyboards.firstMatch.exists { break }
+        usleep(300_000)
+      }
+      if focused && app.keyboards.firstMatch.exists {
+        usleep(300_000)
+        app.typeText(text)
+        return
+      }
+      if attempt == 4 { throw Fail(reason: "\(sel) did not take keyboard focus after 4 taps") }
+      usleep(800_000)
+    }
+  }
+
   func hideKeyboard() {
     _ = try? js("if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); return true;")
     usleep(700_000)
@@ -173,16 +196,13 @@ final class AcceptanceTests: XCTestCase {
   func signIn(email: String, code: () throws -> String, wrongCodeFirst: Bool = false) throws -> String {
     _ = request("POST", "/__ci/reset-limits")
     try go("/login")
-    try tap("#authEmail")
-    try waitFor("keyboard") { app.keyboards.firstMatch.exists }
-    app.typeText(email)
+    try typeInto("#authEmail", email)
     hideKeyboard()
     try tap("#sendBtn")
     try waitFor("code step") { jsBool("return !document.getElementById('stepCode').hidden;") }
     let c = try code()
     if wrongCodeFirst {
-      try tap("#authCode")
-      app.typeText("000000")
+      try typeInto("#authCode", "000000")
       hideKeyboard()
       let seq = lastSeq()
       try tap("#verifyBtn")
@@ -191,8 +211,7 @@ final class AcceptanceTests: XCTestCase {
       shot("login-wrong-code")
       try js("document.getElementById('authCode').value = ''; return true;")
     }
-    try tap("#authCode")
-    app.typeText(c)
+    try typeInto("#authCode", c)
     hideKeyboard()
     let seq = lastSeq()
     try tap("#verifyBtn")
@@ -210,10 +229,8 @@ final class AcceptanceTests: XCTestCase {
   }
 
   func setupIdentity(username: String, display: String) throws {
-    try tap("#username")
-    app.typeText(username)
-    try tap("#displayName")
-    app.typeText(display)
+    try typeInto("#username", username)
+    try typeInto("#displayName", display)
     hideKeyboard()
     try tap("#acceptTerms")
     let seq = lastSeq()
@@ -405,9 +422,7 @@ final class AcceptanceTests: XCTestCase {
     let postText = "Acceptance test post from the \(device) simulator"
     scenario("KEYBOARD-2", "Keyboard on the Fish Tank composer: composer stays visible") {
       try go("/community")
-      try tap("#cmBody")
-      try waitFor("software keyboard") { app.keyboards.firstMatch.exists }
-      app.typeText(postText)
+      try typeInto("#cmBody", postText)
       usleep(600_000)
       shot("keyboard-composer")
       let m = (try js("""
@@ -426,7 +441,7 @@ final class AcceptanceTests: XCTestCase {
     scenario("COMMUNITY-1", "Post to The Fish Tank") {
       hideKeyboard()
       if jsString("return document.getElementById('cmBody').value;") != postText {
-        try tap("#cmBody"); app.typeText(postText); hideKeyboard()
+        try js("document.getElementById('cmBody').value = ''; return true;"); try typeInto("#cmBody", postText); hideKeyboard()
       }
       try tap("form.cm-box button[type=submit]")
       try waitFor("post in feed", timeout: 15) { jsBool("return document.body.innerText.indexOf(\(jsonString(postText))) >= 0 && !document.getElementById('cmBody').value;") || publicFeedText().contains(postText) }
@@ -447,8 +462,7 @@ final class AcceptanceTests: XCTestCase {
       if sharkPostPath.isEmpty { throw Fail(reason: "no synthetic member post in feed") }
       try go(sharkPostPath, expect: "/community/post/")
       let reply = "Acceptance reply from \(device)"
-      try tap("#cmReply")
-      app.typeText(reply)
+      try typeInto("#cmReply", reply)
       hideKeyboard()
       try tap("form.cm-box button[type=submit]")
       try waitFor("reply shown") { jsBool("return document.body.innerText.indexOf(\(jsonString(reply))) >= 0 && !document.getElementById('cmReply').value;") }
@@ -548,12 +562,12 @@ final class AcceptanceTests: XCTestCase {
       defer { _ = request("POST", "/__ci/network", ["down": false]) }
       app.terminate()
       app.activate()
-      let title = app.staticTexts["THE TABLE IS ON A BREAK"]
+      let title = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "on a break")).firstMatch
       if !title.waitForExistence(timeout: 45) { throw Fail(reason: "offline screen not shown") }
       shot("offline")
       _ = request("POST", "/__ci/network", ["down": false])
       let seq = lastSeq()
-      let retry = app.buttons["Try again"]
+      let retry = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "try again")).firstMatch
       if !retry.exists { throw Fail(reason: "no Try again button") }
       retry.tap()
       let l = try waitLoad(after: seq, timeout: 60)
@@ -567,12 +581,12 @@ final class AcceptanceTests: XCTestCase {
       _ = request("POST", "/__ci/network", ["down": true])
       defer { _ = request("POST", "/__ci/network", ["down": false]) }
       try js("setTimeout(function () { location.href = '/blog'; }, 30); return true;", timeout: 5)
-      let title = app.staticTexts["THE TABLE IS ON A BREAK"]
+      let title = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "on a break")).firstMatch
       if !title.waitForExistence(timeout: 45) { throw Fail(reason: "offline screen not shown after losing connection") }
       shot("offline-mid-session")
       _ = request("POST", "/__ci/network", ["down": false])
       let seq = lastSeq()
-      app.buttons["Try again"].tap()
+      app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "try again")).firstMatch.tap()
       let l = try waitLoad(after: seq, timeout: 60)
       let me = authMe()
       if (me["authenticated"] as? Bool) != true { throw Fail(reason: "signed out after recovery") }
@@ -603,8 +617,7 @@ final class AcceptanceTests: XCTestCase {
     scenario("REVIEW-2", "Reviewer isolation: reviewer's post visible only to the reviewer") {
       if pass.isEmpty { throw Untested(reason: "reviewer not signed in") }
       try go("/community")
-      try tap("#cmBody")
-      app.typeText(reviewerPost)
+      try typeInto("#cmBody", reviewerPost)
       hideKeyboard()
       try tap("form.cm-box button[type=submit]")
       try waitFor("reviewer sees own post") { jsBool("return document.body.innerText.indexOf(\(jsonString(reviewerPost))) >= 0 && !document.getElementById('cmBody').value;") }
@@ -628,13 +641,11 @@ final class AcceptanceTests: XCTestCase {
       if (authMe()["authenticated"] as? Bool) == true { throw Fail(reason: "still signed in after revoke") }
       if !landed.hasPrefix("/login") { throw Fail(reason: "/account did not send the revoked reviewer to sign in (\(landed))") }
       _ = request("POST", "/__ci/reset-limits")
-      try tap("#authEmail")
-      app.typeText(reviewer)
+      try typeInto("#authEmail", reviewer)
       hideKeyboard()
       try tap("#sendBtn")
       try waitFor("code step") { jsBool("return !document.getElementById('stepCode').hidden;") }
-      try tap("#authCode")
-      app.typeText(pass)
+      try typeInto("#authCode", pass)
       hideKeyboard()
       let s2 = lastSeq()
       try tap("#verifyBtn")
@@ -652,8 +663,7 @@ final class AcceptanceTests: XCTestCase {
       let seq = lastSeq()
       try tap("a[href=\"/account/delete\"]")
       try waitLoad(after: seq, path: "/account/delete")
-      try tap("#deleteConfirm")
-      app.typeText("DELETE")
+      try typeInto("#deleteConfirm", "DELETE")
       hideKeyboard()
       shot("account-delete-confirm")
       try tap("#deleteBtn")

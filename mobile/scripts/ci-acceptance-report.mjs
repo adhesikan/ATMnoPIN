@@ -17,7 +17,7 @@ for (const d of labels) for (const r of results[d]) if (!order.find((o) => o.id 
 
 const count = (s) => labels.reduce((n, d) => n + results[d].filter((r) => r.status === s).length, 0);
 let md = `# iOS simulator acceptance report\n\n`;
-md += `Build: unsigned ci-mode Simulator app, commit ${process.env.GITHUB_SHA || "local"}. iOS ${devices.runtime || "?"}. `;
+md += `Build: unsigned ci-mode Simulator app, commit ${process.env.GITHUB_SHA || "local"}. iOS ${devices.large_runtime || devices.runtime || "?"} (large), iOS ${devices.small_runtime || "n/a"} (small). `;
 md += `Server: synthetic CI server on the runner (temp SQLite, synthetic accounts, email stubbed). No production data or services.\n\n`;
 md += `Devices: **${names.large}** (recent, large) and **${names.small}** (smallest supported on this runtime).\n\n`;
 md += `Totals across both devices: ${count("pass")} passed, ${count("fail")} failed, ${count("untested")} untested.\n\n`;
