@@ -18,7 +18,8 @@ import type { CapacitorConfig } from "@capacitor/cli";
  *
  * Modes (ATM_MOBILE_MODE):
  * - production (default): https://atmwithnopin.com
- * - ci: a local synthetic server on the build runner (http://localhost:3000).
+ * - ci: a local synthetic server on the build runner (https://localhost:3443,
+ *   throwaway CA trusted only by the CI simulator).
  *   Never points at production; the CI workflow refuses any other combination.
  */
 const mode = process.env.ATM_MOBILE_MODE === "ci" ? "ci" : "production";

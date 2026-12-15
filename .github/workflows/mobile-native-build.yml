@@ -185,6 +185,24 @@ jobs:
         if: ${{ github.event_name == 'push' || inputs.ios_launch_smoke }}
         run: npm ci
 
+      - name: Throwaway TLS CA for the synthetic server (runner + CI simulator only)
+        if: ${{ github.event_name == 'push' || inputs.ios_launch_smoke }}
+        run: |
+          # Capacitor on iOS trusts allowNavigation hosts only over https, so the
+          # synthetic site is served over TLS. The CA lives 2 days, exists only on
+          # this runner and is trusted only by the CI simulator.
+          set -euo pipefail
+          d="$RUNNER_TEMP/tls"; mkdir -p "$d"; cd "$d"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=ATM CI Throwaway CA" -keyout ca.key -out ca.pem \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout leaf.key -out leaf.csr
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -sha256 -extfile ext.cnf -out leaf.pem
+          rm ca.key leaf.csr
+          echo "CI_TLS_CERT=$d/leaf.pem" >> "$GITHUB_ENV"
+          echo "CI_TLS_KEY=$d/leaf.key" >> "$GITHUB_ENV"
+          echo "CI_CA=$d/ca.pem" >> "$GITHUB_ENV"
+
       - name: Simulator launch smoke test (synthetic local server)
         if: ${{ github.event_name == 'push' || inputs.ios_launch_smoke }}
         run: |
@@ -193,8 +211,8 @@ jobs:
           report="$RUNNER_TEMP/bridge-report.jsonl"; : > "$report"
           PORT=3000 REQUEST_LOG="$log" BRIDGE_REPORT="$report" node "$APP_DIR/scripts/ci-synthetic-server.cjs" > "$RUNNER_TEMP/server.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/server.pid"
-          for i in $(seq 1 60); do curl -sf -o /dev/null http://localhost:3000/ && break; sleep 1; done
-          curl -sf -o /dev/null http://localhost:3000/ || { cat "$RUNNER_TEMP/server.log"; echo "::error::synthetic server did not start"; exit 1; }
+          for i in $(seq 1 60); do curl -sf --cacert "$CI_CA" -o /dev/null https://localhost:3443/ && break; sleep 1; done
+          curl -sf --cacert "$CI_CA" -o /dev/null https://localhost:3443/ || { cat "$RUNNER_TEMP/server.log"; echo "::error::synthetic server did not start (https)"; exit 1; }
           : > "$log"   # drop the readiness probes
 
           udid=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | test("^iPhone"))][0].udid')
@@ -202,6 +220,7 @@ jobs:
           echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b
+          xcrun simctl keychain "$udid" add-root-cert "$CI_CA"
           xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 || true
           bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP_PATH/Info.plist")
           echo "BUNDLE_ID=$bundle_id" >> "$GITHUB_ENV"
@@ -243,7 +262,7 @@ jobs:
           report="$RUNNER_TEMP/bridge-report-external.jsonl"; : > "$report"
           CI_EXTERNAL_TEST=1 PORT=3000 REQUEST_LOG="$log" BRIDGE_REPORT="$report" node "$APP_DIR/scripts/ci-synthetic-server.cjs" > "$RUNNER_TEMP/server-external.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/server.pid"
-          for i in $(seq 1 60); do curl -sf -o /dev/null http://localhost:3000/ && break; sleep 1; done
+          for i in $(seq 1 60); do curl -sf --cacert "$CI_CA" -o /dev/null https://localhost:3443/ && break; sleep 1; done
           xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" || true
           xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
           for i in $(seq 1 60); do { grep -q '"phase":"external"' "$report" || grep -q '^FOREIGN GET /external-probe' "$log"; } && break; sleep 2; done
@@ -261,7 +280,7 @@ jobs:
           set -euo pipefail
           kill "$(cat "$RUNNER_TEMP/server.pid")" || true
           sleep 2
-          curl -s -o /dev/null --max-time 3 http://localhost:3000/ && { echo "::error::server still up"; exit 1; } || true
+          curl -s -o /dev/null --max-time 3 --cacert "$CI_CA" https://localhost:3443/ && { echo "::error::server still up"; exit 1; } || true
           xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" || true
           xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
           sleep 15

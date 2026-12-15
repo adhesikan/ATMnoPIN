@@ -18,6 +18,11 @@
  * the app. It POSTs its results to /__ci/report (written to BRIDGE_REPORT),
  * then opens /. A second server on FOREIGN_PORT (default 3001, bound to
  * 127.0.0.1, which is not in allowNavigation) plays the foreign origin.
+ *
+ * HTTPS (CI_TLS_CERT + CI_TLS_KEY, PEM paths): Capacitor on iOS only trusts
+ * allowNavigation hosts over https, so CI serves the site on HTTPS_PORT
+ * (default 3443) and the foreign origin over https too, with a throwaway CA
+ * created on the runner and installed only in the CI simulator.
  */
 const fs = require('fs');
 const os = require('os');
@@ -106,7 +111,7 @@ iframe{width:10px;height:10px;border:0}</style></head>
       for (var k = 0; k < 20 && seen.indexOf('probe-main') < 0; k++) await sleep(100);
       var frameMsg = null;
       window.addEventListener('message', function (ev) { if (ev.data && ev.data.frame) frameMsg = ev.data; });
-      document.getElementById('foreign').src = 'http://127.0.0.1:${FOREIGN_PORT}/frame';
+      document.getElementById('foreign').src = location.protocol + '//127.0.0.1:${FOREIGN_PORT}/frame';
       for (var i = 0; i < 40 && !frameMsg; i++) await sleep(250);
       await sleep(3000);
       R.iframe = frameMsg || { frame: 'did-not-load' };
@@ -119,7 +124,7 @@ iframe{width:10px;height:10px;border:0}</style></head>
     var mode = {};
     try { mode = await (await fetch('/__ci/mode')).json(); } catch (_) {}
     if (mode.external) {
-      location.href = 'http://127.0.0.1:${FOREIGN_PORT}/external-probe';
+      location.href = location.protocol + '//127.0.0.1:${FOREIGN_PORT}/external-probe';
       await sleep(6000);
       await post('/__ci/report', { phase: 'external', still_in_app_page: location.pathname === '/__ci/bridge' });
     }
@@ -170,13 +175,20 @@ app.server.on('request', (req, res) => {
 });
 
 const http = require('http');
-http.createServer((req, res) => {
+const https = require('https');
+const tls = process.env.CI_TLS_CERT && process.env.CI_TLS_KEY
+  ? { cert: fs.readFileSync(process.env.CI_TLS_CERT), key: fs.readFileSync(process.env.CI_TLS_KEY) }
+  : null;
+const dispatch = app.server.listeners('request')[0];
+if (tls) https.createServer(tls, (req, res) => dispatch.call(app.server, req, res)).listen(Number(process.env.HTTPS_PORT || 3443));
+const foreignHandler = (req, res) => {
   const ua = String(req.headers['user-agent'] || '');
   const p = String(req.url || '').split('?')[0];
   log(`FOREIGN ${req.method} ${p} app=${ua.includes(app.NATIVE_APP_UA_MARKER) ? 1 : 0}`);
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(p === '/frame' ? FRAME_PAGE : '<!DOCTYPE html><title>External</title><p>External site (CI probe).</p>');
-}).listen(FOREIGN_PORT, '127.0.0.1');
+};
+(tls ? https.createServer(tls, foreignHandler) : http.createServer(foreignHandler)).listen(FOREIGN_PORT, '127.0.0.1');
 
 (async () => {
   await app.start();

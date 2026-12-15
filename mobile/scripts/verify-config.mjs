@@ -16,7 +16,7 @@ if (!["all", "android", "ios"].includes(platformArg)) {
 }
 const EXPECT = {
   production: { start: "https://atmwithnopin.com/", hosts: ["atmwithnopin.com", "www.atmwithnopin.com"] },
-  ci: { start: "http://localhost:3000/__ci/bridge", hosts: ["localhost"] },
+  ci: { start: "https://localhost:3443/__ci/bridge", hosts: ["localhost"] },
 }[mode];
 if (!EXPECT) {
   console.error(`Unknown mode "${mode}"`);

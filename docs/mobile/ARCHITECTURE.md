@@ -55,7 +55,7 @@ New tables are created with `CREATE TABLE IF NOT EXISTS` at startup, so they app
 | Mode | Start URL | allowNavigation | Used by |
 |---|---|---|---|
 | `production` (default) | `https://atmwithnopin.com/` | atmwithnopin.com, www | store builds, Android CI APK |
-| `ci` | `http://localhost:3000/__ci/bridge` | localhost | iOS simulator launch + bridge probe against a synthetic server on the runner |
+| `ci` | `https://localhost:3443/__ci/bridge` (throwaway CA, CI simulator only) | localhost | iOS simulator launch + bridge probe against a synthetic server on the runner |
 
 `mobile/scripts/verify-config.mjs <mode>` fails the build on any mismatch: wrong start URL or hosts, `server.url` set, cleartext or ATS exceptions in production, missing privacy manifest, and so on.
 
