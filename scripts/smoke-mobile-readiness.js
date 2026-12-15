@@ -156,19 +156,39 @@ async function main() {
   check('isNativeAppRequest only matches the marker', app.isNativeAppRequest({ headers: { 'user-agent': APP_UA } }) && !app.isNativeAppRequest({ headers: { 'user-agent': WEB_UA } }) && !app.isNativeAppRequest({ headers: {} }));
 
   // ─────────────────────────────────────────────────────────────────────────
-  console.log('\nAccount setup: 21+ and Terms acceptance');
+  console.log('\nAccount setup (default: updated Terms not yet in force): 21+ and Community Guidelines');
+  delete process.env.ATM_ENFORCE_TERMS_REACCEPTANCE;
   const newbie = await makeUser('newbie@example.com');
   r = await request('GET', '/account/setup', { cookie: newbie.cookie });
-  check('setup page shows 21+/Terms checkbox', r.status === 200 && r.text.includes('id="acceptTerms"') && r.text.includes("I'm 21 or older") && r.text.includes('/community-guidelines'));
+  check('setup page shows 21+ / Guidelines checkbox', r.status === 200 && r.text.includes('id="acceptTerms"') && r.text.includes("I'm 21 or older") && r.text.includes('/community-guidelines'));
+  check('setup page does NOT ask to agree to the unapproved Terms/Privacy', !/agree to the <a href="\/terms"/.test(r.text) && !r.text.includes('href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span></label>'));
   r = await request('POST', '/api/account/username', { cookie: newbie.cookie, body: { username: 'newbie', display_name: 'Newbie' } });
-  check('username without accept_terms → 400 terms_required', r.status === 400 && r.json.code === 'terms_required');
+  check('username without the 21+ confirmation → 400 terms_required', r.status === 400 && r.json.code === 'terms_required');
   r = await request('POST', '/api/account/username', { cookie: newbie.cookie, body: { username: 'newbie', display_name: 'Newbie', accept_terms: 'yes' } });
-  check('accept_terms must be boolean true', r.status === 400);
+  check('confirmation must be boolean true', r.status === 400);
   r = await request('POST', '/api/account/username', { cookie: newbie.cookie, body: { username: 'newbie', display_name: 'Newbie', accept_terms: true } });
+  check('username with the 21+ confirmation → 200', r.status === 200);
+  await sleep(100);
+  let consent = db.prepare("SELECT consent_type, consent_version, source_feature, email_address FROM consent_log WHERE email_address = 'newbie@example.com'").get();
+  check('21+/Guidelines confirmation logged (not a Terms acceptance)', consent && consent.consent_type === 'account_age21_guidelines' && consent.source_feature === 'account_setup', JSON.stringify(consent));
+  check('no Terms acceptance recorded', (await app.getUserTermsVersion(newbie.user.id)) === null);
+  r = await request('GET', '/account/terms?next=/community', { cookie: newbie.cookie });
+  check('/account/terms redirects while the updated Terms are not in force', r.status === 302 && r.headers.location === '/community', `${r.status} ${r.headers.location}`);
+  r = await request('POST', '/api/account/accept-terms', { cookie: newbie.cookie, body: { accept_terms: true } });
+  check('accept-terms → 409 terms_not_in_force', r.status === 409 && r.json.code === 'terms_not_in_force');
+
+  console.log('\nAccount setup with ATM_ENFORCE_TERMS_REACCEPTANCE=1 (after legal approval): Terms + Privacy');
+  process.env.ATM_ENFORCE_TERMS_REACCEPTANCE = '1';
+  const newbie2 = await makeUser('newbie2@example.com');
+  r = await request('GET', '/account/setup', { cookie: newbie2.cookie });
+  check('setup page asks to agree to Terms, Guidelines and Privacy', r.status === 200 && /agree to the <a href="\/terms"/.test(r.text) && r.text.includes('/privacy'));
+  r = await request('POST', '/api/account/username', { cookie: newbie2.cookie, body: { username: 'newbie2', display_name: 'Newbie Two', accept_terms: true } });
   check('username with accept_terms → 200', r.status === 200);
   await sleep(100);
-  const consent = db.prepare("SELECT consent_type, consent_version, source_feature, email_address FROM consent_log WHERE consent_type = 'account_terms_age21'").get();
-  check('terms acceptance recorded in consent_log', consent && consent.source_feature === 'account_setup' && consent.email_address === 'newbie@example.com', JSON.stringify(consent));
+  consent = db.prepare("SELECT consent_type, consent_version, source_feature FROM consent_log WHERE email_address = 'newbie2@example.com'").get();
+  check('Terms acceptance logged at the current version', consent && consent.consent_type === 'account_terms_age21' && consent.consent_version === app.ACCOUNT_TERMS_VERSION && consent.source_feature === 'account_setup', JSON.stringify(consent));
+  check('Terms acceptance stored', (await app.getUserTermsVersion(newbie2.user.id)) === app.ACCOUNT_TERMS_VERSION);
+  delete process.env.ATM_ENFORCE_TERMS_REACCEPTANCE;
 
   // ─────────────────────────────────────────────────────────────────────────
   console.log('\nObjectionable-term filter');

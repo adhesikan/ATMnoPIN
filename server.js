@@ -11533,6 +11533,17 @@ function termsReacceptanceEnforced() {
   return process.env.ATM_ENFORCE_TERMS_REACCEPTANCE === '1';
 }
 
+// What new accounts confirm at @username setup. Until the updated Terms and
+// Privacy Policy are approved (same switch), new users confirm only the
+// existing 21+ rule and the Community Guidelines (zero tolerance, reporting,
+// blocking); they do not agree to the unapproved Terms/Privacy text.
+function signupAgreementLabelHtml() {
+  if (termsReacceptanceEnforced()) {
+    return `<label class="atm-terms"><input type="checkbox" id="acceptTerms" required /><span>I'm 21 or older and I agree to the <a href="/terms" target="_blank" rel="noopener">Terms of Service</a>, <a href="/community-guidelines" target="_blank" rel="noopener">Community Guidelines</a> (zero tolerance for abusive content or users) and <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span></label>`;
+  }
+  return `<label class="atm-terms"><input type="checkbox" id="acceptTerms" required /><span>I'm 21 or older and I'll follow the <a href="/community-guidelines" target="_blank" rel="noopener">Community Guidelines</a> (zero tolerance for abusive content or users).</span></label>`;
+}
+
 function userTermsSatisfied(user) {
   return !!user && (!termsReacceptanceEnforced() || userHasCurrentTerms(user));
 }
@@ -11781,7 +11792,7 @@ function renderAccountSetupPage(next) {
         <p class="muted" id="usernameHelp" style="margin-top:-.6rem;">3–24 characters: letters, numbers or underscore. It can't be changed later.</p>
         <label for="displayName">Display name</label>
         <input id="displayName" name="display_name" type="text" autocomplete="nickname" maxlength="50" required />
-        <label class="atm-terms"><input type="checkbox" id="acceptTerms" required /><span>I'm 21 or older and I agree to the <a href="/terms" target="_blank" rel="noopener">Terms of Service</a>, <a href="/community-guidelines" target="_blank" rel="noopener">Community Guidelines</a> (zero tolerance for abusive content or users) and <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span></label>
+        ${signupAgreementLabelHtml()}
         <button class="atm-btn" type="submit" id="identityBtn">CREATE MY ATM IDENTITY</button>
       </form>
     </div>
@@ -12740,9 +12751,11 @@ async function handleAuthRoutes(req, res, pathname) {
       sendAuthJson(res, 400, { error: 'Display name must be 1–50 characters.' });
       return true;
     }
-    // Age (21+) + Terms / Community Guidelines acceptance (App Store 1.2 EULA).
+    // Age (21+) + Community Guidelines always; the updated Terms/Privacy only
+    // once they are approved (termsReacceptanceEnforced).
+    const termsInForce = termsReacceptanceEnforced();
     if (body.accept_terms !== true) {
-      sendAuthJson(res, 400, { error: 'Please confirm you are 21 or older and agree to the Terms and Community Guidelines.', code: 'terms_required' });
+      sendAuthJson(res, 400, { error: termsInForce ? 'Please confirm you are 21 or older and agree to the Terms and Community Guidelines.' : 'Please confirm you are 21 or older and will follow the Community Guidelines.', code: 'terms_required' });
       return true;
     }
     try {
@@ -12750,8 +12763,12 @@ async function handleAuthRoutes(req, res, pathname) {
         sendAuthJson(res, 409, { error: 'Your @username is already set. Username changes are not available yet.' });
         return true;
       }
-      try { await recordUserTermsAcceptance(user.id); } catch (err) { console.error('[auth] terms acceptance save failed:', err && err.code ? err.code : 'error'); }
-      logConsent([{ accepted: true, consentType: 'account_terms_age21', consentVersion: ACCOUNT_TERMS_VERSION }], {
+      if (termsInForce) {
+        try { await recordUserTermsAcceptance(user.id); } catch (err) { console.error('[auth] terms acceptance save failed:', err && err.code ? err.code : 'error'); }
+      }
+      logConsent([termsInForce
+        ? { accepted: true, consentType: 'account_terms_age21', consentVersion: ACCOUNT_TERMS_VERSION }
+        : { accepted: true, consentType: 'account_age21_guidelines', consentVersion: 'guidelines' }], {
         ipAddress: getAuthClientIp(req), emailAddress: user.email, userAgent: String(req.headers['user-agent'] || '').slice(0, 300),
         pageUrl: '/account/setup', sourceFeature: 'account_setup',
       }).catch(() => console.error('[auth] terms consent log failed'));
@@ -12982,6 +12999,8 @@ async function handleAuthRoutes(req, res, pathname) {
   }
 
   if (pathname === '/api/account/accept-terms' && method === 'POST') {
+    // The updated Terms can't be accepted before they are approved and switched on.
+    if (!termsReacceptanceEnforced()) { sendAuthJson(res, 409, { error: 'There are no updated Terms to accept.', code: 'terms_not_in_force' }); return true; }
     const user = await requireVerifiedUserJson(req, res);
     if (!user) return true;
     if (!user.username_normalized) { sendAuthJson(res, 403, { error: 'Choose your @username first.', code: 'setup_required', setup_url: '/account/setup' }); return true; }
@@ -13008,6 +13027,7 @@ async function handleAuthRoutes(req, res, pathname) {
 
   if (pathname === '/account/terms') {
     const next = getSafeNextFromReq(req) || '/community';
+    if (!termsReacceptanceEnforced()) { sendAuthRedirect(res, next); return true; }
     const user = await getCurrentUser(req);
     if (!user || !user.email_verified_at) { sendAuthRedirect(res, `/login?next=${encodeURIComponent(`/account/terms?next=${next}`)}`); return true; }
     if (!user.username_normalized) { sendAuthRedirect(res, `/account/setup?next=${encodeURIComponent(next)}`); return true; }
