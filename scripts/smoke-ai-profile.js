@@ -21,15 +21,18 @@ const crypto = require('crypto');
 const DB_FILE = path.join(os.tmpdir(), `ai-profile-smoke-${Date.now()}.sqlite`);
 
 process.env.SQLITE_DB_FILE = DB_FILE;
-delete process.env.DATABASE_URL;
+const testDb = require('./lib/test-db');
+testDb.configure('ai-profile'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 delete process.env.RAILWAY_ENVIRONMENT;
 delete process.env.RAILWAY_PROJECT_ID;
 delete process.env.RAILWAY_SERVICE_ID;
 delete process.env.NODE_ENV;
 process.env.OPENAI_API_KEY = 'sk-test-SUPERSECRET';
 process.env.ADMIN_EMAIL = 'smoke-admin@example.com';
-process.env.ADMIN_PASSWORD = 'smoke-admin-pw';
-delete process.env.ADMIN_PASSWORD_HASH;
+const ADMIN_PASSWORD = 'smoke-admin-pw';
+// Postgres runs set DATABASE_URL, i.e. production mode, where only the SHA-256 hash is accepted.
+process.env.ADMIN_PASSWORD_HASH = require('crypto').createHash('sha256').update(ADMIN_PASSWORD).digest('hex');
+delete process.env.ADMIN_PASSWORD;
 
 const Database = require('better-sqlite3');
 const app = require(path.join(__dirname, '..', 'server.js'));
@@ -96,6 +99,8 @@ function request(method, urlPath, { cookie, body, rawBody, contentType, ip } = {
 
 async function makeUser(email, { verified = true, username = null, display_name = '' } = {}) {
   const user = await app.createUser({ email, username, display_name, trust_level: verified ? 'verified' : 'new', email_verified_at: verified ? new Date().toISOString() : null });
+  // Accounts with a @username have accepted the current 21+/Terms (set at /account/setup).
+  if (user.username) await app.recordUserTermsAcceptance(user.id);
   const token = app.createSessionToken();
   await app.createUserSession({ userId: user.id, tokenHash: app.hashAuthToken(token) });
   return { user, cookie: `${app.USER_SESSION_COOKIE}=${token}` };
@@ -108,7 +113,7 @@ async function main() {
   await app.initializeDatabase();
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   BASE = `http://127.0.0.1:${app.server.address().port}`;
-  const db = new Database(DB_FILE);
+  const db = testDb.openTestDb(DB_FILE);
   const subCount = () => db.prepare('SELECT COUNT(*) AS n FROM player_submissions').get().n;
   const subById = (id) => JSON.parse(db.prepare('SELECT data FROM player_submissions WHERE id = ?').get(id).data);
   const putSpecies = (s) => db.prepare('INSERT INTO wildlife_species (id, data) VALUES (?, ?)').run(s.id, JSON.stringify(s));
@@ -139,7 +144,7 @@ async function main() {
   check('has CASH / TOURNAMENTS / BOTH', ['value="cash"', 'value="tournaments"', 'value="both"', '>CASH<', '>TOURNAMENTS<', '>BOTH<'].every((s) => page.includes(s)));
   check('has style choices', ['AGGRESSIVE', 'TIGHT', 'LOOSE', 'TRICKY', 'NO IDEA 😂'].every((s) => page.includes(`>${s}<`)));
   check('has optional 500-char clue', page.includes('name="player_clue" maxlength="500"') && page.includes('A habit, story, strength, weakness, bad beat, accomplishment — anything.'));
-  check('has consent checkbox', page.includes('type="checkbox" id="aipConsent"') && page.includes('I can review it before anything is published.'));
+  check('has consent checkbox', page.includes('type="checkbox" id="aipConsent"') && page.includes('I can review the result before anything is published.') && page.includes('sent to OpenAI, a third-party AI service'));
   check('has ✨ CREATE MY POKER PROFILE', page.includes('✨ CREATE MY POKER PROFILE'));
   check('no photo / social / casino / hometown fields', !/type="file"|name="(photo|social_link|favorite_casino|city|bad_beat_story|biggest_goal)"/.test(page));
   check('preview has KEEP IT / REGENERATE / EDIT', ['>KEEP IT<', '>REGENERATE<', '>EDIT<'].every((s) => page.includes(s)));
@@ -381,7 +386,7 @@ async function main() {
 
   // ─────────────────────────────────────────────────────────────────────────
   console.log('\nAdmin review (unchanged)');
-  r = await request('POST', '/api/admin/login', { body: { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD } });
+  r = await request('POST', '/api/admin/login', { body: { email: process.env.ADMIN_EMAIL, password: ADMIN_PASSWORD } });
   const adminCookie = (r.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
   if (r.status === 200 && adminCookie) {
     r = await request('PUT', `/api/admin/submissions/${legacySub.id}`, { cookie: adminCookie, body: { status: 'approved' } });

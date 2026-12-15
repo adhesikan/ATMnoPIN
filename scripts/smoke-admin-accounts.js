@@ -26,11 +26,13 @@ const ADMIN_PASSWORD = 'smoke-admin-pass-123';
 
 process.env.SQLITE_DB_FILE = DB_FILE;
 process.env.ADMIN_EMAIL = ADMIN_EMAIL;
-process.env.ADMIN_PASSWORD = ADMIN_PASSWORD;
-process.env.ADMIN_PASSWORD_HASH = '';
+// Postgres runs set DATABASE_URL, i.e. production mode, where only the SHA-256 hash is accepted.
+process.env.ADMIN_PASSWORD_HASH = require('crypto').createHash('sha256').update(ADMIN_PASSWORD).digest('hex');
+delete process.env.ADMIN_PASSWORD;
 process.env.RESEND_API_KEY = 're_smoke_test_key';
 process.env.AUTH_EMAIL_FROM = 'ATM <login@example.com>';
-delete process.env.DATABASE_URL;
+const testDb = require('./lib/test-db');
+testDb.configure('admin-accounts'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 delete process.env.RAILWAY_ENVIRONMENT;
 delete process.env.RAILWAY_PROJECT_ID;
 delete process.env.RAILWAY_SERVICE_ID;
@@ -88,6 +90,8 @@ async function makeSession(userId) {
 
 async function makeUser(email, { username = null, display_name = '', verified = true } = {}) {
   const user = await app.createUser({ email, username, display_name, email_verified_at: verified ? new Date().toISOString() : null });
+  // Accounts with a @username have accepted the current 21+/Terms (set at /account/setup).
+  if (user.username) await app.recordUserTermsAcceptance(user.id);
   const s = await makeSession(user.id);
   return { user, ...s };
 }
@@ -101,7 +105,7 @@ async function main() {
   await app.seedCommunityChannels();
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   BASE = `http://127.0.0.1:${app.server.address().port}`;
-  const db = new Database(DB_FILE);
+  const db = testDb.openTestDb(DB_FILE);
   const countRows = () => ({
     users: db.prepare('SELECT COUNT(*) AS n FROM users').get().n,
     sessions: db.prepare('SELECT COUNT(*) AS n FROM user_sessions').get().n,

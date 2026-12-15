@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <!-- Theme (Sprint 1C.3): dark by default; light only when localStorage.atm_theme === 'light'. Runs before first paint. -->
   <script>try{if(localStorage.getItem('atm_theme')==='light')document.documentElement.setAttribute('data-theme','light');}catch(_){}</script>
+  <!-- Native app shell (mobile/): inert on the web; keep identical to APP_SHELL_HEAD in server.js. -->
+  <script>(function(){try{var C=window.Capacitor,n=!!(C&&C.isNativePlatform&&C.isNativePlatform())||/ATMwithNoPINApp\//.test(navigator.userAgent);if(!n)return;document.documentElement.classList.add('atm-app');var m=document.querySelector('meta[name=viewport]');if(m&&m.content.indexOf('viewport-fit')<0)m.content+=', viewport-fit=cover';}catch(_){}})();</script>
+  <style>html.atm-app body{padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px);-webkit-tap-highlight-color:transparent;}html.atm-app body::after{content:'';position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top,0px);background:var(--page-bg,var(--black));z-index:2147483000;pointer-events:none;}html.atm-app .ticker-wrap{top:env(safe-area-inset-top,0px);}html.atm-app [data-web-only]{display:none!important;}html.atm-app [data-app-only][hidden]{display:inline-block!important;}</style>
   <title>THE ATM GIFT SHOP</title>
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Serif+Display:ital@0;1&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet"/>
   <style>
@@ -174,7 +177,7 @@
     </section>
 
     <footer>
-      <div>Back to <a href="https://atmwithnopin.com">atmwithnopin.com</a></div>
+      <div>Back to <a href="https://www.atmwithnopin.com">atmwithnopin.com</a></div>
     </footer>
   </div>
   <script>
@@ -224,5 +227,6 @@
     })();
   </script>
   <script src="/account-nav.js" defer></script>
+  <script src="/app-shell.js" defer></script>
 </body>
 </html>

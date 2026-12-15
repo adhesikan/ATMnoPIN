@@ -1,0 +1,24 @@
+/* Bundled launcher + offline screen. Brand tokens match the site (CLAUDE.md design system). */
+:root { --black: #0a0a0a; --green: #00c853; --green-dim: #007a33; --felt: #0d2e1a; --gold: #c9a84c; --offwhite: #f0ece0; --gray: #888; color-scheme: dark; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  background: radial-gradient(circle at 50% 38%, var(--felt), var(--black) 70%);
+  color: var(--offwhite);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  -webkit-user-select: none; user-select: none;
+}
+main { max-width: 22rem; padding: 2rem 1.5rem; }
+img { width: 112px; height: 112px; border-radius: 26px; box-shadow: 0 0 40px rgba(0, 200, 83, .18); }
+h1 { font-family: Impact, "Arial Narrow Bold", sans-serif; font-weight: 400; letter-spacing: .06em; font-size: 2rem; margin: 1.2rem 0 .4rem; }
+p { color: var(--gray); font-size: .85rem; line-height: 1.6; }
+.dots::after { content: ''; animation: dots 1.2s steps(4, end) infinite; }
+@keyframes dots { 0% { content: ''; } 25% { content: '.'; } 50% { content: '..'; } 75% { content: '...'; } }
+button {
+  margin-top: 1.4rem; min-width: 12rem; min-height: 48px; border: 0; border-radius: 0;
+  background: var(--green); color: var(--black); font: inherit; font-size: 1rem; letter-spacing: .12em; text-transform: uppercase; cursor: pointer;
+}
+button:disabled { opacity: .5; }
+.small { font-size: .72rem; margin-top: 1rem; }

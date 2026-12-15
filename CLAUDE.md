@@ -33,6 +33,7 @@ A poker entertainment brand site for Dhezz (`@ATMwithNoPIN`). The site is a Node
 | `/community` | server-rendered | Community social feed (Sprint 1C.1); `?channel=<slug>` filters |
 | `/community/post/:id` | server-rendered | Single Community post + flat replies |
 | `/community-wall` | server-rendered | Public **player directory** (unchanged; not the social feed) |
+| `/account/delete` | server-rendered | Account deletion (public info page; confirm form when signed in) |
 
 ## Design System
 
@@ -84,6 +85,7 @@ uploads/               — locally uploaded images (not committed)
 | `DATABASE_URL` | Prod | Railway PostgreSQL connection string; absence triggers SQLite mode |
 | `CLOUDINARY_CLOUD_NAME` | Optional | Cloudinary account name for image CDN |
 | `CLOUDINARY_UPLOAD_PRESET` | Optional | Cloudinary unsigned upload preset |
+| `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` | Optional | Signed deletion of Cloudinary photos from the media deletion queue; absent → items wait for an admin |
 | `PORT` | Railway | Injected by Railway; defaults to 3000 |
 
 ## Blog / Admin System
@@ -216,6 +218,24 @@ Lightweight, **mobile-first** Twitter/X-style feed. Routes/pages/helpers sit jus
 - **Rate limits** (`AUTH_RATE_LIMITS`, in-memory): `community_post_user` 10/h, `community_reply_user` 30/h, `community_like_user` 120/h; validation failures never count and server failures release the hit.
 - **Not built yet**: DMs, follows, user channels, reposts, hashtags, notifications, realtime/WebSockets, uploads, polls, moderation UI, reports/blocking.
 - Smoke test: `node scripts/smoke-community.js` (in-process server, temp SQLite, fetch stubbed).
+
+## Mobile apps (Phase 1, `mobile/`)
+
+Capacitor 9 iOS/Android shell (`com.atmwithnopin.app`, "ATM with No PIN"). Docs: `docs/mobile/` (ARCHITECTURE, COMPLIANCE, PHASE2, README, RELEASE, MODERATION, LEGAL-REVIEW).
+
+- **Shape**: no `server.url`. Bundled `mobile/www/` launcher → `location.replace('https://atmwithnopin.com/')`; `server.allowNavigation` = atmwithnopin.com + www (other hosts open in the system browser); `server.errorPath` = bundled offline screen. Plugins: **Share only**, exact-pinned (Android back is native in `MainActivity`). `allowNavigation` is not officially supported by Capacitor for production; fallback (TWA / plain WKWebView) in ARCHITECTURE.md. iOS is iPhone-only. Cookie auth unchanged (pages are first-party in the WebView).
+- **UA marker** `ATMwithNoPINApp/` (`isNativeAppRequest`): **presentation/privacy only, never authorization**. In-app: no `logPageVisit`, homepage strips `visitor-tracker.js`, `/chat*` + `/admin*` → 404 page, `/api/admin/*` → 403 (`handleNativeAppExclusions`, runs before `handleAuthRoutes`).
+- **`APP_SHELL_HEAD`** (safe areas, `viewport-fit=cover`, `[data-web-only]`/`[data-app-only]`) goes after `THEME_EARLY_SCRIPT` in `renderLayout`; `index.html`/`shop.html` hold a copy — keep identical. `app-shell.js` (loaded everywhere, no-op on web): native share for `[data-native-share]`, same-site `target=_blank` stays in-app.
+- **Static allowlist** `isPublicStaticPath()`: only root-level html/css/images, flat `/uploads/*` images (no html/svg), and `/account-nav.js`, `/visitor-tracker.js`, `/app-shell.js`. Add any new public script there.
+- **UGC safety**: `content_reports` (unique per reporter+target) + `user_blocks` (both DBs). `POST /api/community/(posts|replies|profiles)/:id/report`, `POST /api/community/users/:username/(block|unblock)`, `GET /api/community/blocks`; blocked authors are filtered from the blocker's feed/replies (`COMMUNITY_NOT_BLOCKED_SQL`). Objectionable-term filter `containsBlockedCommunityTerm` in `cleanCommunityBody`. Admin **Reports** tab: `GET /api/admin/reports`, `POST /api/admin/reports/resolve` (remove = soft-delete post/reply or reject profile; dismiss).
+- **Account deletion**: `/account/delete` + `POST /api/account/delete` (`confirm: 'DELETE'`) → `deleteUserAccount()` under `withSubmissionsWriteLock`, one transaction: likes, replies, posts, blocks, filed reports, sessions, codes, terms acceptance, profile link, user, plus every profile from `profilesOwnedForDeletion()` (linked + unclaimed same-email). Writes `player_submission_tombstones` and enqueues uploaded media (`collectUploadedMediaUrls`). Consent logs kept.
+- **Media deletion queue** `media_deletion_queue` (url unique): `processMediaDeletionQueue()` runs 30 s after start then every 10 min; local unlink or signed Cloudinary destroy (own cloud only); skips media still referenced anywhere (`in_use`); backoff 5 min·2^n ≤ 24 h, 8 attempts → `failed`. Admin Reports tab → Photo cleanup; `GET /api/admin/media-deletions`, `POST /api/admin/media-deletions/run`, `POST /api/admin/media-deletions/:id/(retry|mark_removed)`.
+- **`saveSubmissions` is snapshot-aware**: rows from `loadSubmissions()` carry hidden `SUBMISSION_SNAPSHOT` (ids loaded) and `SUBMISSION_ORIGINAL` (row as loaded) Symbols, copied by `{ ...spread }`. Saves skip unchanged rows, three-way merge changed rows onto the current DB row (`mergeSubmissionChanges`, `FOR UPDATE` on Postgres), never resurrect rows deleted meanwhile or tombstoned ids, and delete only ids the caller loaded and dropped. There is **no delete-all fallback**: untagged lists are upsert-only. Delete one profile with `deleteSubmissionById()`. Always save arrays that came from `loadSubmissions()`.
+- **Terms gate**: `/api/account/username` requires `accept_terms: true` (21+, Terms, Guidelines, Privacy) and logs consent `account_terms_age21`; acceptance stored in `user_terms_acceptance` at `ACCOUNT_TERMS_VERSION`. Users without the current version get 403 `terms_required` on post/reply/like and the AI profile creator (report/block allowed via `allowPendingTerms`) and accept at `/account/terms` (`POST /api/account/accept-terms`). Bump `ACCOUNT_TERMS_VERSION` only with a Terms change. **Re-acceptance by existing users is off by default** (pending legal review): `userTermsSatisfied()` only checks the version when `ATM_ENFORCE_TERMS_REACCEPTANCE=1` (read per request). New accounts always confirm 21+ and the Community Guidelines at @username setup; the Terms/Privacy agreement (and `user_terms_acceptance` row) is added only when the flag is on, and `/account/terms` + `POST /api/account/accept-terms` (409 `terms_not_in_force`) are closed while it is off.
+- **AI consent**: every AI endpoint requires `ai_consent: true` (Wildlife: `permission: true`) → 400 `ai_consent_required`; consent logged (`ai_openai_sharing`). Admin generation needs `ai_consent_at` or an AI-first profile (409 otherwise). **AI output reports**: `renderAIReportButton` + `AI_REPORT_SCRIPT` → `POST /api/ai/report` (`content_reports`, target_type `ai_output`).
+- **App-review accounts**: `review_accounts` (by email) + `review_passes` (16-digit, SHA-256 hashed, ≤30 days, revocable). `request-code` never emails them; `verify-code` accepts the pass. `getCurrentUser` returns null for review accounts without an active pass. Their posts/replies/likes (`COMMUNITY_NOT_BLOCKED_SQL`, `communityNotReviewSql`) and profiles (`withoutReviewProfiles` on `/community-wall`, `/players/*`) are visible only to themselves. Admin: ATM Accounts → App Store review access.
+- **Build**: `mobile/` needs Node ≥24 (`npx -y -p node@24 ...`); `mobile/node_modules` is not committed. `node mobile/scripts/verify-config.mjs production|ci` after `cap sync`. CI: `.github/workflows/mobile-native-build.yml` (Android debug APK in production config; iOS simulator build + launch/offline test against `mobile/scripts/ci-synthetic-server.cjs`, never production).
+- Smoke tests: `node scripts/smoke-mobile-readiness.js`, `node scripts/smoke-release-readiness.js`. Any suite runs on Postgres with `SMOKE_PG_URL=<local postgres>` (`scripts/lib/test-db.js`, local hosts only). CI `web-tests.yml` runs all suites on SQLite + a Postgres service container.
 
 ## Firebase Configuration
 

@@ -21,7 +21,8 @@ const crypto = require('crypto');
 const DB_FILE = path.join(os.tmpdir(), `auth-flow-smoke-${Date.now()}.sqlite`);
 
 process.env.SQLITE_DB_FILE = DB_FILE;
-delete process.env.DATABASE_URL;
+const testDb = require('./lib/test-db');
+testDb.configure('auth-flow'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 delete process.env.RAILWAY_ENVIRONMENT;
 delete process.env.RAILWAY_PROJECT_ID;
 delete process.env.RAILWAY_SERVICE_ID;
@@ -113,7 +114,7 @@ async function main() {
   await app.initializeDatabase();
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   BASE = `http://127.0.0.1:${app.server.address().port}`;
-  const db = new Database(DB_FILE);
+  const db = testDb.openTestDb(DB_FILE);
   const userByEmail = (e) => db.prepare('SELECT * FROM users WHERE email_normalized = ?').get(e);
   const insertSubmission = (s) => db.prepare('INSERT INTO player_submissions (id, data) VALUES (?, ?)').run(s.id, JSON.stringify(s));
 
@@ -320,27 +321,27 @@ async function main() {
 
   // ─────────────────────────────────────────────────────────────────────────
   console.log('\nUsername');
-  r = await request('POST', '/api/account/username', { body: { username: 'river_rat', display_name: 'River Rat' } });
+  r = await request('POST', '/api/account/username', { body: { username: 'river_rat', display_name: 'River Rat', accept_terms: true } });
   check('authentication required (401)', r.status === 401);
   const unverified = await app.createUser({ email: 'unverified@example.com' });
   const uvSess = await mkSession(unverified.id);
-  r = await request('POST', '/api/account/username', { cookie: uvSess.cookie, body: { username: 'uv_user', display_name: 'UV' } });
+  r = await request('POST', '/api/account/username', { cookie: uvSess.cookie, body: { username: 'uv_user', display_name: 'UV', accept_terms: true } });
   check('verified email required (403)', r.status === 403);
-  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'bad name!', display_name: 'River Rat' } });
+  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'bad name!', display_name: 'River Rat', accept_terms: true } });
   check('invalid username rejected', r.status === 400);
-  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'ab', display_name: 'River Rat' } });
+  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'ab', display_name: 'River Rat', accept_terms: true } });
   check('too-short username rejected', r.status === 400);
-  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'river_rat', display_name: '   ' } });
+  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'river_rat', display_name: '   ', accept_terms: true } });
   check('empty display name rejected', r.status === 400);
-  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'river_rat', display_name: 'x'.repeat(51) } });
+  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'river_rat', display_name: 'x'.repeat(51), accept_terms: true } });
   check('display name > 50 chars rejected', r.status === 400);
-  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'River_Rat', display_name: '  River   Rat ' } });
+  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'River_Rat', display_name: '  River   Rat ', accept_terms: true } });
   const vNamed = userByEmail('verify@example.com');
   check('valid username works', r.status === 200 && vNamed.username_normalized === 'river_rat' && vNamed.display_name === 'River Rat', r.text);
-  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'new_name', display_name: 'New' } });
+  r = await request('POST', '/api/account/username', { cookie: vCookie, body: { username: 'new_name', display_name: 'New', accept_terms: true } });
   check('username cannot be changed once set (409)', r.status === 409 && userByEmail('verify@example.com').username_normalized === 'river_rat');
   const dupCookie = await login('dupe@example.com');
-  r = await request('POST', '/api/account/username', { cookie: dupCookie, body: { username: 'RIVER_RAT', display_name: 'Copycat' } });
+  r = await request('POST', '/api/account/username', { cookie: dupCookie, body: { username: 'RIVER_RAT', display_name: 'Copycat', accept_terms: true } });
   check('duplicate username rejected (409)', r.status === 409 && !userByEmail('dupe@example.com').username_normalized);
   check('duplicate error exposes no DB detail', !/UNIQUE|constraint|SQLITE/i.test(r.text));
 
@@ -358,7 +359,7 @@ async function main() {
   const claimCookie = await login('claimer@example.com');
   r = await request('POST', '/api/account/claim-profile', { cookie: claimCookie, body: { player_submission_id: 'ps-claim' } });
   check('claim requires username first (403)', r.status === 403);
-  await request('POST', '/api/account/username', { cookie: claimCookie, body: { username: 'carl', display_name: 'Carl' } });
+  await request('POST', '/api/account/username', { cookie: claimCookie, body: { username: 'carl', display_name: 'Carl', accept_terms: true } });
   r = await request('GET', '/api/account/profile-candidates?email=other@example.com', { cookie: claimCookie });
   check('candidates use account email, not request email', r.json && r.json.linked === false && r.json.candidates.length === 1 && r.json.candidates[0].id === 'ps-claim', r.text);
   check('candidate has only safe fields', r.json && Object.keys(r.json.candidates[0]).sort().join() === 'id,name,nickname,slug,status');
@@ -378,14 +379,14 @@ async function main() {
   check('/me has_profile true after claim', r.json.has_profile === true);
 
   const sharedCookie = await login('shared@example.com');
-  await request('POST', '/api/account/username', { cookie: sharedCookie, body: { username: 'shared_sam', display_name: 'Sam' } });
+  await request('POST', '/api/account/username', { cookie: sharedCookie, body: { username: 'shared_sam', display_name: 'Sam', accept_terms: true } });
   r = await request('GET', '/api/account/profile-candidates', { cookie: sharedCookie });
   check('already-owned profile not offered', r.json.candidates.length === 0);
   r = await request('POST', '/api/account/claim-profile', { cookie: sharedCookie, body: { player_submission_id: 'ps-owned' } });
   check('already-owned profile cannot be claimed (409)', r.status === 409 && db.prepare("SELECT user_id FROM user_profile_links WHERE player_submission_id = 'ps-owned'").get().user_id === unverified.id);
 
   const multiCookie = await login('multi@example.com');
-  await request('POST', '/api/account/username', { cookie: multiCookie, body: { username: 'multi_mo', display_name: 'Mo' } });
+  await request('POST', '/api/account/username', { cookie: multiCookie, body: { username: 'multi_mo', display_name: 'Mo', accept_terms: true } });
   r = await request('GET', '/api/account/profile-candidates', { cookie: multiCookie });
   const multi = userByEmail('multi@example.com');
   check('multiple candidates listed, none auto-selected', r.json.candidates.length === 2 && !db.prepare('SELECT 1 FROM user_profile_links WHERE user_id = ?').get(multi.id));
@@ -433,7 +434,7 @@ async function main() {
   r = await request('GET', '/account', { cookie: vCookie });
   check('/account with no profile offers CREATE', r.text.includes('CREATE MY POKER PROFILE') && r.text.includes('href="/ai-profile-generator"'));
   const xssCookie = await login('xss@example.com');
-  await request('POST', '/api/account/username', { cookie: xssCookie, body: { username: 'xss_x', display_name: 'X' } });
+  await request('POST', '/api/account/username', { cookie: xssCookie, body: { username: 'xss_x', display_name: 'X', accept_terms: true } });
   r = await request('GET', '/account', { cookie: xssCookie });
   check('/account with candidate offers CLAIM (escaped)', r.text.includes('CLAIM MY EXISTING PROFILE') && r.text.includes('&lt;script&gt;alert(1)&lt;/script&gt;') && !r.text.includes('<script>alert(1)'));
 
@@ -501,7 +502,7 @@ async function main() {
   check('/account/setup?next= continues to the generator after username', r.status === 200 && r.text.includes('var done = "/ai-profile-generator";') && r.text.includes('href="/ai-profile-generator">NOT MINE / CONTINUE WITHOUT CLAIMING'));
   r = await request('GET', '/account/setup', { cookie: nextCookie });
   check('/account/setup without next still ends at /account', r.text.includes('var done = "/account";') && r.text.includes('href="/account">NOT MINE'));
-  r = await request('POST', '/api/account/username', { cookie: nextCookie, body: { username: 'next_flow', display_name: 'Next Flow' } });
+  r = await request('POST', '/api/account/username', { cookie: nextCookie, body: { username: 'next_flow', display_name: 'Next Flow', accept_terms: true } });
   check('username set', r.status === 200, r.text);
   r = await request('GET', '/account/setup?next=/ai-profile-generator', { cookie: nextCookie });
   check('/account/setup with username + next → generator', r.status === 302 && r.headers.location === GEN);

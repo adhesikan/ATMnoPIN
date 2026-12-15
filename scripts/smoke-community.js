@@ -21,7 +21,8 @@ const crypto = require('crypto');
 const DB_FILE = path.join(os.tmpdir(), `community-smoke-${Date.now()}.sqlite`);
 
 process.env.SQLITE_DB_FILE = DB_FILE;
-delete process.env.DATABASE_URL;
+const testDb = require('./lib/test-db');
+testDb.configure('community'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 delete process.env.RAILWAY_ENVIRONMENT;
 delete process.env.RAILWAY_PROJECT_ID;
 delete process.env.RAILWAY_SERVICE_ID;
@@ -38,7 +39,7 @@ const Database = require('better-sqlite3');
 // additive avatar migration is exercised against a legacy row.
 const LEGACY_USER_ID = crypto.randomUUID();
 {
-  const legacy = new Database(DB_FILE);
+  const legacy = testDb.openTestDb(DB_FILE);
   legacy.exec(`CREATE TABLE users (
     id TEXT PRIMARY KEY, email TEXT NOT NULL, email_normalized TEXT NOT NULL UNIQUE, username TEXT,
     username_normalized TEXT UNIQUE, display_name TEXT NOT NULL DEFAULT '', email_verified_at TEXT,
@@ -82,6 +83,8 @@ function request(method, urlPath, { cookie, body, rawBody, contentType } = {}) {
 // Creates a user + live atm_session; returns { user, cookie, token, tokenHash }.
 async function makeUser(email, { username = null, display_name = '', verified = true, status = 'active' } = {}) {
   const user = await app.createUser({ email, username, display_name, status, email_verified_at: verified ? new Date().toISOString() : null });
+  // Accounts with a @username have accepted the current 21+/Terms (set at /account/setup).
+  if (user.username) await app.recordUserTermsAcceptance(user.id);
   const token = app.createSessionToken();
   const tokenHash = app.hashAuthToken(token);
   await app.createUserSession({ userId: user.id, tokenHash });
@@ -97,7 +100,7 @@ async function main() {
   await app.initializeDatabase();
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   BASE = `http://127.0.0.1:${app.server.address().port}`;
-  const db = new Database(DB_FILE);
+  const db = testDb.openTestDb(DB_FILE);
 
   // ─────────────────────────────────────────────────────────────────────────
   console.log('\nDatabase');
@@ -314,7 +317,7 @@ async function main() {
   check('two users → count 2', r.json.liked === true && r.json.like_count === 2);
   let dup = null;
   try { db.prepare('INSERT INTO community_likes (post_id, user_id, created_at) VALUES (?, ?, ?)').run(p1.id, bob.user.id, new Date().toISOString()); } catch (e) { dup = e; }
-  check('duplicate like row impossible (PK)', dup && /UNIQUE|PRIMARY/.test(String(dup.code || dup.message)));
+  check('duplicate like row impossible (PK)', dup && /UNIQUE|PRIMARY|duplicate key/i.test(String(dup.code || dup.message)));
   check('exactly one like row per user', db.prepare('SELECT COUNT(*) AS n FROM community_likes WHERE post_id = ? AND user_id = ?').get(p1.id, bob.user.id).n === 1);
   r = await request('GET', '/api/community/posts', { cookie: bob.cookie });
   const p1ForBob = r.json.posts.find((p) => p.id === p1.id);

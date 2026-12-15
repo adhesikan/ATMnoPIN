@@ -12,6 +12,8 @@ const path = require('path');
 const ROOT = path.join(__dirname, '..');
 const PORT = process.env.SMOKE_PORT ? Number(process.env.SMOKE_PORT) : 3989;
 const DB_FILE = path.join(os.tmpdir(), `theme-smoke-${Date.now()}.sqlite`);
+const testDb = require('./lib/test-db');
+testDb.configure('theme'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 const BASE = `http://localhost:${PORT}`;
 
 let failures = 0;
@@ -28,7 +30,7 @@ function startServer() {
         ...process.env,
         PORT: String(PORT),
         SQLITE_DB_FILE: DB_FILE,
-        DATABASE_URL: '',
+        DATABASE_URL: process.env.DATABASE_URL || '',
         ADMIN_EMAIL: 'theme-smoke@example.com',
         ADMIN_PASSWORD: 'theme-smoke-pw',
         ADMIN_PASSWORD_HASH: '',

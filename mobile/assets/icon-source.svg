@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="felt" cx="50%" cy="42%" r="70%">
+      <stop offset="0" stop-color="#0d2e1a"/>
+      <stop offset="1" stop-color="#0a0a0a"/>
+    </radialGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="14" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#felt)"/>
+  <rect x="222" y="250" width="580" height="350" rx="56" fill="#07140c" stroke="#00c853" stroke-width="22" filter="url(#glow)"/>
+  <text x="512" y="495" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="800" font-size="196" letter-spacing="10" fill="#00c853" filter="url(#glow)">ATM</text>
+  <rect x="362" y="636" width="300" height="24" rx="12" fill="#1e3a28"/>
+  <path transform="translate(512 0) scale(0.82) translate(-512 75)" d="M512 742 C 470 800, 420 818, 420 862 C 420 900, 470 912, 498 884 L 486 930 L 538 930 L 526 884 C 554 912, 604 900, 604 862 C 604 818, 554 800, 512 742 Z" fill="#c9a84c"/>
+</svg>

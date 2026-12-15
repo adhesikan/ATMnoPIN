@@ -1,0 +1,29 @@
+{
+  "name": "atmwithnopin-mobile",
+  "private": true,
+  "version": "1.0.0",
+  "description": "ATM with No PIN iOS/Android app (Capacitor). Independent from the Railway web deploy: Railway never installs or builds this folder.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "prepare:www": "node scripts/prepare-www.mjs production",
+    "prepare:www:ci": "node scripts/prepare-www.mjs ci",
+    "sync": "npm run prepare:www && cap sync",
+    "sync:ci": "npm run prepare:www:ci && ATM_MOBILE_MODE=ci cap sync",
+    "verify": "node scripts/verify-config.mjs",
+    "open:ios": "cap open ios",
+    "open:android": "cap open android"
+  },
+  "dependencies": {
+    "@capacitor/android": "9.2.0",
+    "@capacitor/core": "9.2.0",
+    "@capacitor/ios": "9.2.0",
+    "@capacitor/share": "9.0.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "9.2.0",
+    "typescript": "5.6.3"
+  }
+}
