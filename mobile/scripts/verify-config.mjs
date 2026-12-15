@@ -15,7 +15,7 @@ if (!["all", "android", "ios"].includes(platformArg)) {
   process.exit(1);
 }
 const EXPECT = {
-  production: { start: "https://atmwithnopin.com/", hosts: ["atmwithnopin.com", "www.atmwithnopin.com"] },
+  production: { start: "https://www.atmwithnopin.com/", hosts: ["atmwithnopin.com", "www.atmwithnopin.com"] },
   ci: { start: "https://localhost:3443/__ci/bridge", hosts: ["localhost"] },
 }[mode];
 if (!EXPECT) {

@@ -99,7 +99,7 @@ jobs:
           apk=app/build/outputs/apk/debug/app-debug.apk
           test -f "$apk"
           unzip -l "$apk" | grep -q 'assets/public/offline.html' || { echo "::error::bundled offline screen missing"; exit 1; }
-          unzip -p "$apk" assets/public/start-config.js | grep -q '"https://atmwithnopin.com/"' || { echo "::error::wrong start URL"; exit 1; }
+          unzip -p "$apk" assets/public/start-config.js | grep -q '"https://www.atmwithnopin.com/"' || { echo "::error::wrong start URL"; exit 1; }
           if unzip -p "$apk" assets/capacitor.config.json | grep -q '"url"'; then echo "::error::server.url present"; exit 1; fi
           "$ANDROID_HOME"/build-tools/37.0.0/aapt2 dump badging "$apk" | grep -E "^package:|sdkVersion|targetSdkVersion|application-label:" || true
           ls -la "$apk"

@@ -17,7 +17,8 @@ import type { CapacitorConfig } from "@capacitor/cli";
  *   or admin in-app). It is never used for authorization.
  *
  * Modes (ATM_MOBILE_MODE):
- * - production (default): https://atmwithnopin.com
+ * - production (default): https://www.atmwithnopin.com (the bare domain only
+ *   redirects over http; its HTTPS does not answer)
  * - ci: a local synthetic server on the build runner (https://localhost:3443,
  *   throwaway CA trusted only by the CI simulator).
  *   Never points at production; the CI workflow refuses any other combination.

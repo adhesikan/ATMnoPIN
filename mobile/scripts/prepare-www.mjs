@@ -1,6 +1,7 @@
 // Writes www/start-config.js for a build mode. The start URL is the only
 // mode-specific value in the bundled web assets.
-//   production → https://atmwithnopin.com/   (store builds)
+//   production → https://www.atmwithnopin.com/   (store builds; the bare domain has no
+//                working HTTPS, only an http → www redirect at the registrar)
 //   ci         → https://localhost:3443/__ci/bridge (synthetic local server on the CI
 //                runner; its bridge-probe page runs native-bridge checks, then opens /)
 import { writeFileSync } from "node:fs";
@@ -8,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 const START_URLS = {
-  production: "https://atmwithnopin.com/",
+  production: "https://www.atmwithnopin.com/",
   ci: "https://localhost:3443/__ci/bridge",
 };
 const mode = process.argv[2] || "production";

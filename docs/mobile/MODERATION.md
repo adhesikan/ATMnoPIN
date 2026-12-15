@@ -4,7 +4,7 @@ The Community Guidelines and both app stores expect objectionable content to be 
 
 ## Every day (once, same time each day)
 
-1. Open `https://atmwithnopin.com/admin` on a computer (admin is not available in the apps), then the **Reports** tab. The tab shows the open count.
+1. Open `https://www.atmwithnopin.com/admin` on a computer (admin is not available in the apps), then the **Reports** tab. The tab shows the open count.
 2. For each report:
    - **Fish Tank post or reply, Poker Profile:** read it in context ("Open ↗").
      - Breaks the Guidelines (hate, harassment, sexual content, threats, spam, doxxing, real-money solicitation) → **Remove**. Posts and replies are hidden; profiles become rejected.

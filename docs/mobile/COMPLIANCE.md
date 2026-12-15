@@ -11,7 +11,7 @@ These are draft answers for App Store Connect and Google Play Console. They are 
 | UGC: block abusive users | ✅ | ⋯ → Block. Hidden from your feed and replies; manage in My ATM → Blocked accounts |
 | UGC: act within 24h, published contact | ✅ process / ⚠️ staffing | Admin → **Reports** tab (remove or dismiss). Guidelines promise 24h review. Contact hello@atmwithnopin.com. **Someone must actually check the Reports tab daily.** |
 | UGC: users agree to terms with zero tolerance | ✅ | Required checkbox at @username setup (21+, Terms, Guidelines, Privacy), logged as consent `account_terms_age21`. **Existing users** without the current terms version (`ACCOUNT_TERMS_VERSION` 2026-12) must accept at `/account/terms` before posting, replying, liking or using AI profile creation (they can still read, report and block) |
-| Account deletion in-app (Apple 5.1.1(v)) and web link (Play) | ✅ | My ATM → Delete my account. Web: `https://atmwithnopin.com/account/delete`. Deletes the linked profile **and older unclaimed profiles with the same verified email**; uploaded photos go to a durable deletion queue (local + Cloudinary, retried with backoff, never deletes media still used elsewhere; admin Reports tab → Photo cleanup) |
+| Account deletion in-app (Apple 5.1.1(v)) and web link (Play) | ✅ | My ATM → Delete my account. Web: `https://www.atmwithnopin.com/account/delete`. Deletes the linked profile **and older unclaimed profiles with the same verified email**; uploaded photos go to a durable deletion queue (local + Cloudinary, retried with backoff, never deletes media still used elsewhere; admin Reports tab → Photo cleanup) |
 | Third-party AI disclosure and consent (Apple 5.1.2(i)) | ✅ | **Every** AI feature requires an explicit checkbox naming OpenAI (AI profile, Wildlife alter ego, AI personality, AI story rewrite, Rail rewrite); the server rejects calls without `ai_consent: true` and logs consent. Admin-triggered AI generation is refused for profiles whose owner never consented. Privacy Policy `#ai` |
 | In-app reporting of AI output (Google Play AI-Generated Content policy) | ✅ | "Report" button next to every AI result → `POST /api/ai/report` → admin Reports tab ("AI-generated draft", Mark reviewed). Works signed out |
 | App Review sign-in | ✅ | Restricted review accounts with admin-issued passes (below) |
@@ -42,7 +42,7 @@ Not collected in the apps: location, contacts, browsing history, search history,
 - Data collected: Email address, Name, User IDs, Photos, Other user-generated content (as above). Optionally Approximate location (see the note above).
 - Shared with third parties: **Yes, for AI features.** The nickname, game, style and clue text is sent to OpenAI when the user taps an AI action (a service provider processing on our behalf; Play may treat it as "not shared". Confirm wording with counsel). Email (Resend) for sign-in codes, image hosting (Cloudinary).
 - Encrypted in transit: **Yes** (HTTPS only).
-- Deletion: **Yes**, in-app and at `https://atmwithnopin.com/account/delete`.
+- Deletion: **Yes**, in-app and at `https://www.atmwithnopin.com/account/delete`.
 - Collection required? Email is required for an account. Browsing is possible without one.
 
 ## Age rating (expected; confirm in each questionnaire)

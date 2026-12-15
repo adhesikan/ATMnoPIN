@@ -7,7 +7,7 @@ App ID `com.atmwithnopin.app`, display name **ATM with No PIN**, Capacitor 9.2 (
 ```
 App launch
   └─ bundled www/ (app origin: capacitor://localhost on iOS, https://localhost on Android)
-       index.html → launcher.js → location.replace("https://atmwithnopin.com/")
+       index.html → launcher.js → location.replace("https://www.atmwithnopin.com/")
                                      │
          atmwithnopin.com pages (server-rendered by server.js, unchanged stack)
                                      │  page load fails (offline, DNS, TLS, 5xx at connect)
@@ -54,7 +54,7 @@ New tables are created with `CREATE TABLE IF NOT EXISTS` at startup, so they app
 
 | Mode | Start URL | allowNavigation | Used by |
 |---|---|---|---|
-| `production` (default) | `https://atmwithnopin.com/` | atmwithnopin.com, www | store builds, Android CI APK |
+| `production` (default) | `https://www.atmwithnopin.com/` | atmwithnopin.com, www | store builds, Android CI APK |
 | `ci` | `https://localhost:3443/__ci/bridge` (throwaway CA, CI simulator only) | localhost | iOS simulator launch + bridge probe against a synthetic server on the runner |
 
 `mobile/scripts/verify-config.mjs <mode>` fails the build on any mismatch: wrong start URL or hosts, `server.url` set, cleartext or ATS exceptions in production, missing privacy manifest, and so on.
