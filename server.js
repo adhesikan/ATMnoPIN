@@ -1781,7 +1781,10 @@ async function findReportTarget(targetType, targetId) {
   return null;
 }
 
-// One report per reporter per target (unique index). Returns { created }.
+// One OPEN report per reporter per target. The unique index covers every row
+// (reporter, target), so after moderators resolve a report the same reporter's
+// new report REOPENS their earlier row (new reason, note and time) instead of
+// being swallowed as a duplicate. Returns { created, reopened? }.
 async function createContentReport({ reporterId, targetType, targetId, reason, details = '' }) {
   if (!CONTENT_REPORT_TARGETS.includes(targetType)) throw identityError('REPORT_INVALID_TARGET', 'That cannot be reported.');
   if (!Object.prototype.hasOwnProperty.call(CONTENT_REPORT_REASONS, reason)) throw identityError('REPORT_INVALID_REASON', 'Pick a reason.');
@@ -1796,8 +1799,12 @@ async function createContentReport({ reporterId, targetType, targetId, reason, d
     scheduleModeratorNotification({ targetType, targetId: String(target.id), category: CONTENT_REPORT_REASONS[reason] });
     return { created: true };
   } catch (err) {
-    if (isUniqueViolation(err)) return { created: false };
-    throw err;
+    if (!isUniqueViolation(err)) throw err;
+    const reopenSql = "UPDATE content_reports SET status = 'open', reason = ?, details = ?, created_at = ?, resolved_at = NULL, resolution = NULL WHERE reporter_user_id = ? AND target_type = ? AND target_id = ? AND status <> 'open'";
+    const reopened = await identityRun(...communitySql(reopenSql, reopenSql), [reason, details, new Date().toISOString(), String(reporterId), targetType, String(target.id)]);
+    if (!reopened) return { created: false }; // still open: a real duplicate
+    scheduleModeratorNotification({ targetType, targetId: String(target.id), category: CONTENT_REPORT_REASONS[reason] });
+    return { created: true, reopened: true };
   }
 }
 
@@ -2048,6 +2055,7 @@ async function notifyModeratorsOfReport({ targetType, targetId, category }) {
 
 function scheduleModeratorNotification(report) {
   const p = notifyModeratorsOfReport(report)
+    .then((result) => { console.log(`[moderation] report alert ${result.sent ? 'sent' : 'not sent: ' + (result.reason || 'unknown')} (${report.targetType})`); return result; })
     .catch((err) => { console.error('[moderation] notification error:', err && err.code ? err.code : 'error'); return { sent: false, reason: 'error' }; })
     .finally(() => pendingModeratorNotifications.delete(p));
   pendingModeratorNotifications.add(p);
@@ -7771,6 +7779,7 @@ function renderAdminPage(submissions = []) {
           }).catch(function () {});
         };
         window.loadModSummary();
+        setInterval(function () { if (!document.hidden) window.loadModSummary(); }, 60000);
         if (location.hash === '#reports') { var t = document.querySelector('.admin-tab[data-panel="reportsPanel"]'); if (t) t.click(); }
       })();
     </script>

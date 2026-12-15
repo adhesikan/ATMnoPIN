@@ -7,7 +7,7 @@ The Community Guidelines and both app stores expect objectionable content to be 
 Each newly reported item emails the moderators right away: Fish Tank posts and replies, Poker Profiles, AI results, and Rail posts that exist. The email says only the category (e.g. "Harassment or bullying"), the kind of item, when it was submitted, how many reports are open, and a link to `https://www.atmwithnopin.com/admin#reports` (Rail: `/admin/rail`). The reported content, the reporter, their note and any ids stay in the admin dashboard, which needs your admin sign-in.
 
 - **Who gets it:** `MODERATOR_EMAIL` in Railway (comma-separated, up to 5). If it isn't set, `ADMIN_EMAIL` gets it. It is sent from `AUTH_EMAIL_FROM` with the existing Resend key, so no new service is needed.
-- **No duplicates:** one email per item while it's open, however many people report it. After you **Remove** or **Dismiss** it, a new report emails again. Rail posts: at most one email per post per day.
+- **No duplicates:** one email per item while it's open, however many people report it. After you **Remove** or **Dismiss** it, a new report emails again, including one from the same member who reported it before (their earlier report is reopened). Rail posts: at most one email per post per day.
 - **Limits:** at most 20 emails an hour. Anything beyond that still shows in the dashboard count.
 - **Failures:** a failed email is retried once a minute later. Reports are always saved, whether or not the email goes out. The dashboard banner shows "FAILED in 24 h" if alerts aren't getting through.
 - **The dashboard banner** at the top of `/admin` shows the open report count, how old the oldest is (highlighted after 24 h), Rail reports from the last 7 days, and whether email alerts are on.

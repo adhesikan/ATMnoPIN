@@ -167,6 +167,56 @@ async function main() {
   check('new report after dismissal → a new email', r.status === 200 && okSent().length === before + 2 && okSent()[okSent().length - 1].body.subject.endsWith('Hate speech or slurs'));
 
   // ─────────────────────────────────────────────────────────────────────────
+  // Regression (production acceptance test 2026-12-15): a member reported a
+  // post, the admin dismissed it, and the SAME member reported the same post
+  // again. The unique (reporter, target) index swallowed the second report as
+  // "already reported": nothing stored, no email, dashboard "No open reports".
+  console.log('\nRegression: same member re-reports the same post after dismissal');
+  const frank = await makeUser('frank@example.com', 'frank');
+  const rp = await app.createCommunityPost({ userId: alice.user.id, channelSlug: 'general', body: 'regression post' });
+  let m0 = okSent().length;
+  r = await request('POST', `/api/community/posts/${rp.id}/report`, { cookie: frank.cookie, body: { reason: 'spam', details: 'first' } });
+  await settle();
+  check('1st report: saved, email sent', r.status === 200 && r.json.already_reported === false && okSent().length === m0 + 1);
+  r = await request('POST', '/api/admin/reports/resolve', { cookie: admin, body: { target_type: 'community_post', target_id: rp.id, action: 'dismiss' } });
+  check('admin dismisses it', r.status === 200 && r.json.reports_closed === 1);
+  r = await request('GET', '/api/admin/reports/summary', { cookie: admin });
+  const openBefore = r.json.open_reports;
+  m0 = okSent().length;
+  r = await request('POST', `/api/community/posts/${rp.id}/report`, { cookie: frank.cookie, body: { reason: 'harassment', details: 'second time' } });
+  await settle();
+  check('2nd report by the SAME member: accepted as a new report (not "already reported")', r.status === 200 && r.json.already_reported === false, JSON.stringify(r.json));
+  const row = db.prepare('SELECT status, reason, details, resolved_at, resolution FROM content_reports WHERE reporter_user_id = ? AND target_id = ?').get(frank.user.id, rp.id);
+  check('report is open again with the new reason/note (resolution cleared)', row && row.status === 'open' && row.reason === 'harassment' && row.details === 'second time' && !row.resolved_at && !row.resolution, JSON.stringify(row));
+  check('still one row per member + post (unique index kept)', count('SELECT COUNT(*) AS n FROM content_reports WHERE reporter_user_id = ? AND target_id = ?', frank.user.id, rp.id) === 1);
+  check('moderator email sent for the re-report', okSent().length === m0 + 1 && okSent()[m0].body.subject === '[ATM moderation] New report: Harassment or bullying');
+  r = await request('GET', '/api/admin/reports/summary', { cookie: admin });
+  check('dashboard summary shows it (open count +1)', r.json.open_reports === openBefore + 1);
+  r = await request('GET', '/api/admin/reports', { cookie: admin });
+  check('admin Reports queue lists the post again', (r.json.items || []).some((it) => it.target_id === rp.id));
+  m0 = okSent().length;
+  r = await request('POST', `/api/community/posts/${rp.id}/report`, { cookie: frank.cookie, body: { reason: 'spam' } });
+  await settle();
+  check('3rd report while still open: already_reported, no email', r.json.already_reported === true && okSent().length === m0);
+  r = await request('POST', '/api/admin/reports/resolve', { cookie: admin, body: { target_type: 'community_post', target_id: rp.id, action: 'dismiss' } });
+  m0 = okSent().length;
+  const race = await Promise.all([1, 2].map(() => request('POST', `/api/community/posts/${rp.id}/report`, { cookie: frank.cookie, body: { reason: 'spam' } })));
+  await settle();
+  check('two simultaneous re-reports after a 2nd dismissal: one reopens, one is a duplicate, one email',
+    race.filter((x) => x.json.already_reported === false).length === 1 && race.filter((x) => x.json.already_reported === true).length === 1 && okSent().length === m0 + 1);
+  // Same for a Poker Profile.
+  const prof2 = { id: crypto.randomUUID(), slug: 'reprofile', name: 'Re', email: 're@example.com', status: 'approved', edit_token: crypto.randomBytes(16).toString('hex'), created_at: new Date().toISOString() };
+  await app.insertPlayerSubmissionRow(prof2);
+  await request('POST', '/api/community/profiles/reprofile/report', { cookie: frank.cookie, body: { reason: 'spam' } });
+  await settle();
+  await request('POST', '/api/admin/reports/resolve', { cookie: admin, body: { target_type: 'player_profile', target_id: prof2.id, action: 'dismiss' } });
+  m0 = okSent().length;
+  r = await request('POST', '/api/community/profiles/reprofile/report', { cookie: frank.cookie, body: { reason: 'personal_info' } });
+  await settle();
+  check('Poker Profile: same member re-reports after dismissal → open + email', r.json.already_reported === false && okSent().length === m0 + 1
+    && count("SELECT COUNT(*) AS n FROM content_reports WHERE reporter_user_id = ? AND target_id = ? AND status = 'open'", frank.user.id, prof2.id) === 1);
+
+  // ─────────────────────────────────────────────────────────────────────────
   console.log('\nOther report types');
   const prof = { id: crypto.randomUUID(), slug: 'moddy', name: 'Moddy', email: 'm@example.com', status: 'approved', edit_token: crypto.randomBytes(16).toString('hex'), created_at: new Date().toISOString() };
   await app.insertPlayerSubmissionRow(prof);
