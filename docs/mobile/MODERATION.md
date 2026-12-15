@@ -38,6 +38,10 @@ Production has no `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET`, so photos from
 
 To switch to automatic deletion later, the owner adds `CLOUDINARY_API_KEY` and `CLOUDINARY_API_SECRET` in Railway (Cloudinary → Settings → API Keys). The next queue run (≤ 10 min) deletes the pending items itself. No code change is needed.
 
+## Known limitation and future enhancement
+
+**Moderation history is not fully preserved.** Each member has one report row per item. If the same member reports an item again after it was dismissed or removed, that row is reopened, which replaces the earlier decision (`resolution`, `resolved_at`) with the new report. The owner accepted this trade-off on 2026-12-15. Future enhancement: keep every moderation action in an append-only history (who acted, action, time, previous status). For example, add a `content_report_actions` table written by `resolveContentReports()` and by the reopen path, plus a history view in the admin Reports tab. That would need a schema change and a deploy.
+
 ## Every week
 
 - Check `hello@atmwithnopin.com` for reports sent by email, DMCA notices and deletion requests (deletions: ask the person to use My ATM → Delete my account; if they can't sign in, delete the account from ATM Accounts after confirming the email address).
