@@ -26,12 +26,20 @@ Nothing here has been run against production. Every production step needs the ow
 | 2026-12-15 01:50 | a205613 (`.dockerignore`) | e2b7f174 | Success. Hotfix live; internal files 404; admin login limited |
 | 2026-12-15 03:38 | a205613 (owner set admin variables in Railway) | 04c0401f | Success. Admin login no longer falls back to the public `.env.example` values |
 | 2026-12-15 04:13 | 66737fd (`hotfix/admin-auth-config` merge) | 5a64a031 | Success. No `.env.example` loading; admin fails closed without its variables; `Secure; SameSite=Strict` admin cookie. **Rollback target for the feature deploy** |
+| 2026-12-15 07:50 | 5b882bc (`feature/mobile-phase1` @ 6204aba merge) | 9b57767b | Success. Mobile Phase 1 + 2 server changes. Data preserved (12 profiles on wall, 2 posts, 8 blog posts, 9 species, 17 chronicles); 0 5xx in the first 9.5 h |
 
 **Railpack 0.46 build failure.** `node_modules/` is committed to git. Railpack ≥ 0.46 adds a default `node_modules` exclude but scans for `**/patches` before applying it, found `node_modules/better-sqlite3/deps/patches` and emitted a `COPY` that the build context no longer contained ("not found"). A root `.dockerignore` containing `node_modules` is applied before scanning, so the plan no longer references it. **Keep `.dockerignore`.** Long-term cleanup: stop tracking `node_modules/` in git (it includes a macOS `better-sqlite3` binary that must never reach the Linux image).
 
 **Admin credentials.** Until 03:38 UTC on 2026-12-15, production had no admin variables in Railway and `server.js` filled them from the committed, public `.env.example`. The owner has since set `ADMIN_EMAIL`, `ADMIN_PASSWORD_HASH` and a junk `ADMIN_PASSWORD` in Railway. `hotfix/admin-auth-config` removes the fallback; **keep those variables set**, or admin sign-in is disabled (the website keeps working).
 
 **Production URL:** the Railway service answers on `https://www.atmwithnopin.com`. The bare domain `atmwithnopin.com` is a Namecheap redirect that only works over http (https times out); fixing it is a DNS change for the owner.
+
+## Moderator report emails (`feature/moderator-report-email`)
+
+- **New table** `moderator_notifications` (created at startup with `CREATE TABLE IF NOT EXISTS`, additive; older code ignores it).
+- **Works without new variables:** alerts go to `ADMIN_EMAIL` through the existing `RESEND_API_KEY` + `AUTH_EMAIL_FROM`. Optional: set `MODERATOR_EMAIL` (owner, in Railway) to use a different address or several.
+- **Also fixes** the local-SQLite Rail report insert, which wrote `'pending'` into `post_id`/`created_at`. Production (Postgres) was not affected.
+- **Rollback:** redeploy 9b57767b (5b882bc). The new table can stay.
 
 ## What deploying the feature branch changes for the live website
 

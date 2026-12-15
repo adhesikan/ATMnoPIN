@@ -245,6 +245,15 @@ async function initializeDatabase() {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_content_reports_once ON content_reports (reporter_user_id, target_type, target_id);
       CREATE INDEX IF NOT EXISTS idx_content_reports_status ON content_reports (status, created_at);
+      CREATE TABLE IF NOT EXISTS moderator_notifications (
+        dedupe_key TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS user_blocks (
         blocker_user_id TEXT NOT NULL,
         blocked_user_id TEXT NOT NULL,
@@ -464,6 +473,15 @@ async function initializeDatabase() {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_content_reports_once ON content_reports (reporter_user_id, target_type, target_id);
       CREATE INDEX IF NOT EXISTS idx_content_reports_status ON content_reports (status, created_at);
+      CREATE TABLE IF NOT EXISTS moderator_notifications (
+        dedupe_key TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS user_blocks (
         blocker_user_id TEXT NOT NULL,
         blocked_user_id TEXT NOT NULL,
@@ -1724,6 +1742,7 @@ async function createAIOutputReport({ reporterId, feature, content, details = ''
     'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
   ), [id, String(reporterId), 'ai_output', id, null, 'ai_output', payload, 'open', new Date().toISOString()]);
+  scheduleModeratorNotification({ targetType: 'ai_output', targetId: id, category: `AI-generated content (${AI_REPORT_FEATURES[feature]})` });
   return { created: true, id };
 }
 
@@ -1774,6 +1793,7 @@ async function createContentReport({ reporterId, targetType, targetId, reason, d
       'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
     ), [crypto.randomUUID(), String(reporterId), targetType, String(target.id), target.user_id ? String(target.user_id) : null, reason, details, 'open', new Date().toISOString()]);
+    scheduleModeratorNotification({ targetType, targetId: String(target.id), category: CONTENT_REPORT_REASONS[reason] });
     return { created: true };
   } catch (err) {
     if (isUniqueViolation(err)) return { created: false };
@@ -1873,7 +1893,170 @@ async function resolveContentReports(targetType, targetId, action) {
   }
   const sql = "UPDATE content_reports SET status = 'resolved', resolution = ?, resolved_at = ? WHERE target_type = ? AND target_id = ? AND status = 'open'";
   const closed = await identityRun(...communitySql(sql, sql), [action === 'remove' ? 'removed' : 'dismissed', new Date().toISOString(), targetType, id]);
+  // A later new report of this item notifies moderators again.
+  try { await releaseModeratorNotification(targetType, id); } catch (err) { console.error('[moderation] release failed:', err && err.code ? err.code : 'error'); }
   return { target_type: targetType, target_id: id, action, reports_closed: closed };
+}
+
+// ── Moderator email notifications for new reports ───────────────────────────
+// Sent through the existing Resend setup (RESEND_API_KEY + AUTH_EMAIL_FROM) to
+// MODERATOR_EMAIL (comma-separated, up to 5); falls back to ADMIN_EMAIL. The
+// email carries only the category, the kind of item, the time and a link to the
+// admin Reports page (admin sign-in required). Never the reported content, the
+// reporter, their note or any id.
+// Duplicates: a claim row per item (moderator_notifications PRIMARY KEY) is
+// written before sending, so further reports of an item that is still open,
+// concurrent requests and several server instances never send twice. Closing
+// the item's reports releases the claim. Rail reports have no resolve flow:
+// one email per post per UTC day. At most MODERATOR_EMAIL_HOURLY_MAX emails an
+// hour (a flood still shows in the dashboard count).
+// Sending starts after the report is saved, is never awaited by the request
+// and never throws: email problems cannot affect reports.
+const MODERATOR_EMAIL_HOURLY_MAX = 20;
+const REPORT_ITEM_LABELS = {
+  community_post: 'Fish Tank post',
+  community_reply: 'Fish Tank reply',
+  player_profile: 'Poker Profile',
+  ai_output: 'AI-generated result',
+  rail_post: 'Rail post',
+};
+const moderatorEmailSentAt = [];
+const pendingModeratorNotifications = new Set();
+let moderatorNotConfiguredLogged = false;
+
+function moderatorRecipients() {
+  const raw = String(process.env.MODERATOR_EMAIL || process.env.ADMIN_EMAIL || '');
+  const list = raw.split(',').map((e) => normalizeUserEmail(e)).filter((e) => looksLikeEmail(e));
+  return [...new Set(list)].slice(0, 5);
+}
+
+function moderatorNotificationsConfigured() {
+  return !!(process.env.RESEND_API_KEY && process.env.AUTH_EMAIL_FROM && moderatorRecipients().length);
+}
+
+function moderatorDedupeKey(targetType, targetId, now = new Date()) {
+  if (targetType === 'rail_post') return `rail_post:${targetId}:${now.toISOString().slice(0, 10)}`;
+  return `${targetType}:${targetId}`;
+}
+
+async function releaseModeratorNotification(targetType, targetId) {
+  const sql = 'DELETE FROM moderator_notifications WHERE dedupe_key = ?';
+  return identityRun(...communitySql(sql, sql), [moderatorDedupeKey(targetType, String(targetId))]);
+}
+
+async function getModerationSummary() {
+  const sql = "SELECT COUNT(*) AS n, COUNT(DISTINCT target_type || ':' || target_id) AS items, MIN(created_at) AS oldest FROM content_reports WHERE status = 'open'";
+  const open = (await identityGet(...communitySql(sql, sql), [])) || {};
+  const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
+  const dayAgo = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const railSql = 'SELECT COUNT(*) AS n FROM rail_reports WHERE created_at >= ?';
+  const rail = (await identityGet(...communitySql(railSql, railSql), [weekAgo])) || {};
+  const nSql = 'SELECT status, COUNT(*) AS n FROM moderator_notifications WHERE updated_at >= ? GROUP BY status';
+  const notif = await identityAll(...communitySql(nSql, nSql), [dayAgo]);
+  const byStatus = Object.fromEntries(notif.map((r) => [r.status, Number(r.n)]));
+  return {
+    open_reports: Number(open.n || 0),
+    open_items: Number(open.items || 0),
+    oldest_open_at: open.oldest || null,
+    rail_reports_7d: Number(rail.n || 0),
+    email_alerts: {
+      configured: moderatorNotificationsConfigured(),
+      recipients: moderatorRecipients().length,
+      sent_24h: byStatus.sent || 0,
+      failed_24h: byStatus.failed || 0,
+      throttled_24h: byStatus.throttled || 0,
+    },
+  };
+}
+
+async function sendModeratorEmail(to, subject, text, html) {
+  let res;
+  try {
+    res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: process.env.AUTH_EMAIL_FROM, to, subject, html, text }),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (err) {
+    throw identityError('EMAIL_SEND_FAILED', `request failed (${err && err.name ? err.name : 'network error'})`);
+  }
+  if (!res.ok) throw identityError('EMAIL_SEND_FAILED', `provider returned HTTP ${res.status}`);
+}
+
+function buildModeratorEmail({ targetType, category, submittedAt, summary }) {
+  const item = REPORT_ITEM_LABELS[targetType] || 'Item';
+  const when = `${submittedAt.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+  const link = targetType === 'rail_post' ? `${SITE_ORIGIN}/admin/rail` : `${SITE_ORIGIN}/admin#reports`;
+  const backlog = targetType === 'rail_post'
+    ? `Rail reports in the last 7 days: ${summary.rail_reports_7d}`
+    : `Open reports: ${summary.open_reports} on ${summary.open_items} item${summary.open_items === 1 ? '' : 's'}`;
+  const subject = `[ATM moderation] New report: ${category}`;
+  const text = `A new report needs review.\n\nCategory: ${category}\nItem: ${item}\nSubmitted: ${when}\n${backlog}\n\nReview it in the admin dashboard (sign-in required):\n${link}\n\nReport details are shown only in the admin dashboard. Our published commitment is review within 24 hours.`;
+  const e = escapeHtml;
+  const html = `<div style="font-family:Arial,Helvetica,sans-serif;background:#0a0a0a;color:#f0ece0;padding:28px">
+  <div style="font-size:22px;letter-spacing:2px;font-weight:bold;color:#00c853">ATMwithNoPIN moderation</div>
+  <p style="font-size:15px">A new report needs review.</p>
+  <table style="font-size:14px;color:#f0ece0" cellpadding="4">
+    <tr><td style="color:#888">Category</td><td>${e(category)}</td></tr>
+    <tr><td style="color:#888">Item</td><td>${e(item)}</td></tr>
+    <tr><td style="color:#888">Submitted</td><td>${e(when)}</td></tr>
+    <tr><td style="color:#888">Backlog</td><td>${e(backlog)}</td></tr>
+  </table>
+  <p style="margin:22px 0"><a href="${e(link)}" style="background:#00c853;color:#0a0a0a;padding:10px 18px;text-decoration:none;font-weight:bold">OPEN REPORTS (SIGN-IN REQUIRED)</a></p>
+  <p style="font-size:12px;color:#888">Report details are shown only in the admin dashboard. Our published commitment is review within 24 hours.</p>
+</div>`;
+  return { subject, text, html };
+}
+
+async function notifyModeratorsOfReport({ targetType, targetId, category }) {
+  if (!moderatorNotificationsConfigured()) {
+    if (!moderatorNotConfiguredLogged) { console.warn('[moderation] report emails off: set RESEND_API_KEY, AUTH_EMAIL_FROM and MODERATOR_EMAIL (or ADMIN_EMAIL)'); moderatorNotConfiguredLogged = true; }
+    return { sent: false, reason: 'not_configured' };
+  }
+  const submittedAt = new Date();
+  const key = moderatorDedupeKey(targetType, targetId, submittedAt);
+  const nowIso = submittedAt.toISOString();
+  const claimSql = 'INSERT INTO moderator_notifications (dedupe_key, target_type, status, attempts, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT (dedupe_key) DO NOTHING';
+  const claimed = await identityRun(...communitySql(claimSql, claimSql), [key, targetType, 'sending', nowIso, nowIso]);
+  if (!claimed) return { sent: false, reason: 'duplicate' };
+  const mark = (status, attempts, lastError) => {
+    const sql = 'UPDATE moderator_notifications SET status = ?, attempts = ?, last_error = ?, updated_at = ? WHERE dedupe_key = ?';
+    return identityRun(...communitySql(sql, sql), [status, attempts, lastError, new Date().toISOString(), key]);
+  };
+  const hourAgo = Date.now() - 3600 * 1000;
+  while (moderatorEmailSentAt.length && moderatorEmailSentAt[0] < hourAgo) moderatorEmailSentAt.shift();
+  if (moderatorEmailSentAt.length >= MODERATOR_EMAIL_HOURLY_MAX) { await mark('throttled', 0, 'hourly email limit reached'); return { sent: false, reason: 'throttled' }; }
+  moderatorEmailSentAt.push(Date.now());
+  let summary;
+  try { summary = await getModerationSummary(); } catch { summary = { open_reports: '?', open_items: '?', rail_reports_7d: '?' }; } // the count is optional; the alert is not
+  const { subject, text, html } = buildModeratorEmail({ targetType, category, submittedAt, summary });
+  const retryMs = Number(process.env.MODERATOR_EMAIL_RETRY_MS || 60000);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      await sendModeratorEmail(moderatorRecipients(), subject, text, html);
+      await mark('sent', attempt, null);
+      return { sent: true };
+    } catch (err) {
+      const msg = String((err && err.message) || 'error').slice(0, 200);
+      if (attempt === 2) { await mark('failed', attempt, msg); console.error('[moderation] report email failed:', msg); return { sent: false, reason: 'failed' }; }
+      await new Promise((r) => { const t = setTimeout(r, retryMs); if (t.unref) t.unref(); });
+    }
+  }
+  return { sent: false };
+}
+
+function scheduleModeratorNotification(report) {
+  const p = notifyModeratorsOfReport(report)
+    .catch((err) => { console.error('[moderation] notification error:', err && err.code ? err.code : 'error'); return { sent: false, reason: 'error' }; })
+    .finally(() => pendingModeratorNotifications.delete(p));
+  pendingModeratorNotifications.add(p);
+  return p;
+}
+
+// Tests: wait until every notification started so far has finished.
+async function waitForModeratorNotifications() {
+  while (pendingModeratorNotifications.size) await Promise.allSettled([...pendingModeratorNotifications]);
 }
 
 // ── Uploaded-media deletion queue (account deletion) ─────────────────────────
@@ -6365,6 +6548,7 @@ function renderAdminReportsPanel() {
               api('/api/admin/reports/resolve', { target_type: it.target_type, target_id: it.target_id, action: action }).then(function (r) {
                 document.getElementById('rpStatus').textContent = (action === 'remove' ? 'Removed. ' : 'Dismissed. ') + r.reports_closed + ' report(s) closed.';
                 load();
+                if (window.loadModSummary) window.loadModSummary();
               }).catch(function (e) { b.disabled = false; document.getElementById('rpStatus').textContent = e.message; });
             });
           });
@@ -6399,7 +6583,7 @@ function renderAdminReportsPanel() {
           .catch(function (e) { document.getElementById('mqStatus').textContent = e.message; });
       });
       document.getElementById('rpRefresh').addEventListener('click', function () { load(); loadMedia(); });
-      window.rpShowReports = function () { load(); loadMedia(); };
+      window.rpShowReports = function () { load(); loadMedia(); if (window.loadModSummary) window.loadModSummary(); };
       api('/api/admin/reports').then(function (d) {
         var n = (d.items || []).length;
         var tab = document.querySelector('.admin-tab[data-panel="reportsPanel"]');
@@ -6713,6 +6897,7 @@ function renderAdminPage(submissions = []) {
       <h1>Publishing Dashboard</h1>
       <p class="body-text" style="max-width:60ch;">Manage blog posts and Hall of Fame Chronicles.</p>
     </section>
+    <div id="modSummary" class="notice" role="status" style="display:none;margin-bottom:1rem;"></div>
     <div class="admin-tabs">
       <button class="admin-tab active" data-panel="blogPanel">Blog Posts</button>
       <button class="admin-tab" data-panel="chronPanel">Chronicles</button>
@@ -7553,6 +7738,41 @@ function renderAdminPage(submissions = []) {
           if (btn.dataset.panel === 'consentPanel' && !consentLoaded) { loadConsent(); }
         });
       });
+      // Moderation summary (pending reports + email alert status) and #reports deep link.
+      (function () {
+        var box = document.getElementById('modSummary');
+        function ago(iso) { var h = Math.floor((Date.now() - new Date(iso).getTime()) / 3600000); return h < 1 ? 'under 1 h' : h + ' h'; }
+        function el(tag, text, style) { var e = document.createElement(tag); e.textContent = text; if (style) e.style.cssText = style; return e; }
+        window.loadModSummary = function () {
+          fetch('/api/admin/reports/summary', { credentials: 'same-origin' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+            if (!d || !d.ok) return;
+            box.textContent = '';
+            var line = el('p', '', 'margin:0;');
+            if (d.open_reports > 0) {
+              var late = d.oldest_open_at && (Date.now() - new Date(d.oldest_open_at).getTime()) > 24 * 3600000;
+              line.appendChild(el('strong', d.open_reports + ' open report' + (d.open_reports === 1 ? '' : 's') + ' on ' + d.open_items + ' item' + (d.open_items === 1 ? '' : 's'), 'color:var(--gold);'));
+              line.appendChild(el('span', ' · oldest ' + ago(d.oldest_open_at) + ' ago' + (late ? ' (past the 24 h commitment)' : ''), late ? 'color:var(--gold);' : ''));
+              var go = el('a', ' Review →', 'margin-left:.5rem;color:var(--green);cursor:pointer;');
+              go.href = '#reports';
+              go.addEventListener('click', function (ev) { ev.preventDefault(); var t = document.querySelector('.admin-tab[data-panel="reportsPanel"]'); if (t) t.click(); });
+              line.appendChild(go);
+            } else {
+              line.appendChild(el('span', 'No open reports.'));
+            }
+            if (d.rail_reports_7d > 0) line.appendChild(el('span', ' · Rail reports (7 days): ' + d.rail_reports_7d, 'color:var(--gray);'));
+            box.appendChild(line);
+            var a = d.email_alerts || {};
+            var mail = a.configured ? 'Email alerts on (' + a.recipients + ' recipient' + (a.recipients === 1 ? '' : 's') + '), sent in 24 h: ' + (a.sent_24h || 0)
+              : 'Email alerts off: set MODERATOR_EMAIL (or ADMIN_EMAIL), RESEND_API_KEY and AUTH_EMAIL_FROM.';
+            if (a.failed_24h) mail += ' · FAILED in 24 h: ' + a.failed_24h;
+            if (a.throttled_24h) mail += ' · not sent (hourly limit) in 24 h: ' + a.throttled_24h;
+            box.appendChild(el('p', mail, 'margin:.3rem 0 0;font-size:.8em;color:' + (a.failed_24h ? 'var(--gold)' : 'var(--gray)') + ';'));
+            box.style.display = '';
+          }).catch(function () {});
+        };
+        window.loadModSummary();
+        if (location.hash === '#reports') { var t = document.querySelector('.admin-tab[data-panel="reportsPanel"]'); if (t) t.click(); }
+      })();
     </script>
     ${renderAdminAccountsPanel()}
     ${renderAdminReportsPanel()}
@@ -9469,8 +9689,12 @@ async function reportRailPost(postId, reportType, description, reporterIp) {
   if (pgPool) {
     await pgPool.query(`INSERT INTO rail_reports (id,post_id,status,created_at,data) VALUES ($1,$2,'pending',$3,$4)`, [id, postId, now, data]);
   } else if (sqliteDb) {
-    sqliteDb.prepare(`INSERT INTO rail_reports (id,post_id,status,created_at,data) VALUES (?,'pending',?,'pending',?)`).run(id, now, data);
+    sqliteDb.prepare(`INSERT INTO rail_reports (id,post_id,status,created_at,data) VALUES (?,?,'pending',?,?)`).run(id, postId, now, data);
   }
+  // Rail reports are anonymous: only email for posts that exist, so made-up ids can't use up the hourly email cap.
+  const railPostSql = 'SELECT 1 AS hit FROM rail_posts WHERE id = ?';
+  const exists = await identityGet(...communitySql(railPostSql, railPostSql), [String(postId)]).catch(() => null);
+  if (exists) scheduleModeratorNotification({ targetType: 'rail_post', targetId: String(postId).slice(0, 100), category: RAIL_REPORT_TYPES[reportType] || 'Other' });
 }
 
 async function loadConsentLog({ limit = 100, offset = 0 } = {}) {
@@ -13941,6 +14165,10 @@ async function handleAdminAccountRoutes(req, res, pathname) {
     return true;
   }
 
+  if (pathname === '/api/admin/reports/summary' && method === 'GET') {
+    try { sendAuthJson(res, 200, { ok: true, ...(await getModerationSummary()) }); } catch (err) { adminAccountError(res, 'reports-summary', err); }
+    return true;
+  }
   if (pathname === '/api/admin/reports' && method === 'GET') {
     try { sendAuthJson(res, 200, { ok: true, items: await listOpenContentReports() }); } catch (err) { adminAccountError(res, 'reports', err); }
     return true;
@@ -14124,7 +14352,7 @@ const server = http.createServer(async (req, res) => {
               const res = await fetch('/api/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
               const data = await res.json();
               if (!res.ok) { document.getElementById('loginStatus').textContent = data.error || 'Login failed'; return; }
-              window.location.href = '/admin';
+              window.location.href = '/admin' + (location.hash === '#reports' ? '#reports' : '');
             });
           </script>
         </section>`, '', { darkOnly: true }));
@@ -15855,6 +16083,11 @@ module.exports = {
   loadSubmissions,
   saveSubmissions,
   deleteSubmissionById,
+  notifyModeratorsOfReport,
+  waitForModeratorNotifications,
+  getModerationSummary,
+  moderatorRecipients,
+  MODERATOR_EMAIL_HOURLY_MAX,
   insertPlayerSubmissionRow,
   recordUserTermsAcceptance,
   getUserTermsVersion,
