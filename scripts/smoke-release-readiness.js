@@ -288,6 +288,28 @@ async function main() {
     cloudinaryResult = 'ok';
     r = await request('GET', '/admin', { cookie: admin });
     check('admin page has photo cleanup + review access blocks', r.text.includes('id="mqList"') && r.text.includes('id="reviewAccess"'));
+    // Regression (production 2026-12-15): the review-access block was rendered after
+    // the ATM Accounts panel's closing </div>, so it showed under every tab but only
+    // loaded when ATM Accounts was opened ("Loading…" forever on Reports).
+    const panelOf = (html, id) => {
+      const at = html.indexOf(`id="${id}"`);
+      if (at < 0) return 'missing';
+      const re = /<div\b[^>]*>|<\/div>/g;
+      const stack = [];
+      let m;
+      while ((m = re.exec(html)) && m.index < at) {
+        if (m[0] === '</div>') stack.pop();
+        else { const pm = m[0].match(/id="([A-Za-z]+Panel)"/); stack.push(pm ? pm[1] : null); }
+      }
+      const owner = stack.filter(Boolean).pop();
+      return owner || 'none';
+    };
+    check('review access sits inside the ATM Accounts panel (loads when that tab opens)', panelOf(r.text, 'reviewAccess') === 'accountsPanel', panelOf(r.text, 'reviewAccess'));
+    check('review access list inside the ATM Accounts panel', panelOf(r.text, 'raList') === 'accountsPanel', panelOf(r.text, 'raList'));
+    check('reports list + photo cleanup inside the Reports panel', panelOf(r.text, 'rpList') === 'reportsPanel' && panelOf(r.text, 'mqList') === 'reportsPanel', `${panelOf(r.text, 'rpList')} ${panelOf(r.text, 'mqList')}`);
+    check('accounts list inside the ATM Accounts panel', panelOf(r.text, 'aaList') === 'accountsPanel');
+    check('moderation banner is outside the panels (always visible)', panelOf(r.text, 'modSummary') === 'none');
+    check('opening ATM Accounts loads review access', /window\.aaShowAccounts = function \(\) \{[^}]*window\.raLoad\(\)/.test(r.text));
   } finally {
     for (const f of [uploadPath, sharedPath]) { try { fs.unlinkSync(f); } catch {} }
     delete process.env.CLOUDINARY_API_KEY;

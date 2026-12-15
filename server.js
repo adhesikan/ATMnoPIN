@@ -6653,6 +6653,7 @@ function renderAdminAccountsPanel() {
         <div class="aa-pager"><button id="aaPrev" class="secondary" type="button">← Newer</button><span class="aa-muted" id="aaPageInfo"></span><button id="aaNext" class="secondary" type="button">Older →</button></div>
       </div>
       <div id="aaDetailView" style="display:none;"></div>
+      ${renderAdminReviewAccessBlock()}
     </div>
     <script>
     (function () {
@@ -6819,8 +6820,7 @@ function renderAdminAccountsPanel() {
       });
       window.aaShowAccounts = function () { if (!loaded) loadList(); if (window.raLoad) window.raLoad(); };
     })();
-    </script>
-    ${renderAdminReviewAccessBlock()}`;
+    </script>`;
 }
 
 // App-store review access: restricted non-admin reviewer accounts + passes.
