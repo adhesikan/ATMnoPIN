@@ -25,6 +25,7 @@ Nothing here has been run against production. Every production step needs the ow
 | 2026-12-15 01:23 | 950dbb7 (hotfix merge) | b0c94642 | **Build failed**: Railpack 0.46.1 bug (below). Production stayed on 468c2ff2 |
 | 2026-12-15 01:50 | a205613 (`.dockerignore`) | e2b7f174 | Success. Hotfix live; internal files 404; admin login limited |
 | 2026-12-15 03:38 | a205613 (owner set admin variables in Railway) | 04c0401f | Success. Admin login no longer falls back to the public `.env.example` values |
+| 2026-12-15 04:13 | 66737fd (`hotfix/admin-auth-config` merge) | 5a64a031 | Success. No `.env.example` loading; admin fails closed without its variables; `Secure; SameSite=Strict` admin cookie. **Rollback target for the feature deploy** |
 
 **Railpack 0.46 build failure.** `node_modules/` is committed to git. Railpack ≥ 0.46 adds a default `node_modules` exclude but scans for `**/patches` before applying it, found `node_modules/better-sqlite3/deps/patches` and emitted a `COPY` that the build context no longer contained ("not found"). A root `.dockerignore` containing `node_modules` is applied before scanning, so the plan no longer references it. **Keep `.dockerignore`.** Long-term cleanup: stop tracking `node_modules/` in git (it includes a macOS `better-sqlite3` binary that must never reach the Linux image).
 
@@ -79,7 +80,7 @@ Note the active Railway deployment (commit) before pushing.
 ### Post-deploy checks (read-only, plus your own account)
 
 ```sh
-for p in / /blog /stories/poker-wildlife /community /community-wall /login /terms /privacy /community-guidelines /account/delete; do
+for p in / /blog /stories/poker-wildlife /community /community-wall /login /terms /privacy /community-guidelines /support /account/delete; do
   printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://www.atmwithnopin.com$p")"; done   # 200 (or 302 for /account/delete)
 for p in /server.js /package.json /.env.example /mobile/package.json /docs/mobile/RELEASE.md; do
   printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://www.atmwithnopin.com$p")"; done   # 404
@@ -89,7 +90,7 @@ Deployment logs must show `[admin] sign-in enabled (sha256)`. Then with your own
 
 ## Rollback
 
-- **Code:** Railway → Deployments → previous deployment → **Redeploy**, or `git revert -m 1 <merge-commit> && git push origin main`.
+- **Code:** Railway → Deployments → 5a64a031 (66737fd) → **Redeploy**, or `git revert -m 1 <merge-commit> && git push origin main`.
 - **Data:** the new tables are additive and unused by the old code, so a code rollback is safe without touching the database. Leave them in place. Restore from the backup only if data was damaged (owner decision; `pg_restore --clean` into a new database first and compare).
 - Rolling back after users accepted the updated Terms loses nothing: acceptance rows stay and apply again on redeploy.
 
