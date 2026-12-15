@@ -37,6 +37,10 @@ function envFileLoadingAllowed(env = process.env) {
 }
 if (envFileLoadingAllowed()) loadEnvFile(path.join(__dirname, '.env'));
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
+// Canonical public origin for absolute links (share, canonical/OG, profile URLs).
+// www is the host Railway serves over HTTPS; the bare domain only redirects over
+// plain http, so https://atmwithnopin.com/... links would not load (web or app).
+const SITE_ORIGIN = 'https://www.atmwithnopin.com';
 
 const mimeTypes = {
   '.html': 'text/html',
@@ -8112,6 +8116,43 @@ async function railReport(postId) {
 `);
 }
 
+// Support page: the App Store / Play "support URL". Static content, no user input.
+function renderSupportPage() {
+  return renderLayout('Support | ATMNOPIN™', `
+<style>
+.sp-hero{padding:2.5rem 0 1.5rem;border-bottom:1px solid #1e1e1e;}
+.sp-h1{font-family:'Bebas Neue',sans-serif;font-size:clamp(2.5rem,6vw,4rem);line-height:1;color:var(--offwhite);margin:.5rem 0;}
+.sp-lead{font-size:.82rem;color:#b0a898;max-width:52ch;line-height:1.85;margin-top:.5rem;}
+.sp-body{max-width:65ch;padding:2rem 0 3rem;}
+.sp-body h2{font-family:'Bebas Neue',sans-serif;font-size:1.4rem;letter-spacing:.1em;color:var(--green);margin:1.75rem 0 .5rem;}
+.sp-body p,.sp-body li{font-size:.8rem;color:#b0a898;line-height:1.75;}
+.sp-body ul{padding-left:1.1rem;}
+[data-theme="light"] .sp-hero{border-bottom:1px solid var(--border);}
+[data-theme="light"] .sp-lead,[data-theme="light"] .sp-body p,[data-theme="light"] .sp-body li{color:var(--text-secondary);}
+</style>
+<div class="sp-hero">
+  <p class="eyebrow">&#x2756; ATMNOPIN&#x2122; Help</p>
+  <h1 class="sp-h1">Support</h1>
+  <p class="sp-lead">Help for the ATM with No PIN website and apps for iPhone and Android. Email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> for anything this page doesn&rsquo;t answer.</p>
+</div>
+<div class="sp-body">
+  <h2>Signing in</h2>
+  <p>Tap <strong>Sign In</strong>, enter your email and type the code we send you. There is no password. No code? Check spam, wait a minute and ask for a new one. Codes expire after 10 minutes.</p>
+  <h2>Reporting and blocking</h2>
+  <p>Use the &#x22EF; menu on any post, reply or profile to <strong>Report</strong> it or <strong>Block</strong> the person. Every AI result has a <strong>Report</strong> button too. We review reports within 24 hours. Manage blocked accounts in My ATM. Read the <a href="/community-guidelines">Community Guidelines</a>.</p>
+  <h2>Deleting your account</h2>
+  <p>My ATM &rarr; <strong>Delete my account</strong>, or go to <a href="/account/delete">www.atmwithnopin.com/account/delete</a>. If you can't sign in, email us from the address on the account.</p>
+  <h2>Privacy and terms</h2>
+  <ul>
+    <li><a href="/privacy">Privacy Policy</a></li>
+    <li><a href="/terms">Terms of Service</a></li>
+    <li><a href="/dmca">DMCA Policy</a></li>
+  </ul>
+  <h2>About</h2>
+  <p>ATM with No PIN is poker entertainment by Sunfish Technologies LLC: stories, satire and a community for players 21 and over. There is no real-money gaming.</p>
+</div>`);
+}
+
 function renderCommunityGuidelinesPage() {
   return renderLayout('Community Guidelines | ATMNOPIN™', `
 <style>
@@ -8193,7 +8234,7 @@ function renderTermsPage() {
   <h2>5a. AI Features</h2>
   <p>Some optional features use OpenAI to generate entertainment content from text you enter. AI output is fictional entertainment, may be inaccurate, and is shown to you for review before it is published. See the <a href="/privacy#ai">Privacy Policy</a>.</p>
   <h2>5b. Account Deletion</h2>
-  <p>You can delete your account at any time from My ATM or at <a href="/account/delete">atmwithnopin.com/account/delete</a>.</p>
+  <p>You can delete your account at any time from My ATM or at <a href="/account/delete">www.atmwithnopin.com/account/delete</a>.</p>
   <h2>6. Disclaimer</h2>
   <p>ATMNOPIN™ is a poker entertainment and community platform. Nothing on this site constitutes gambling advice, financial advice, or legal advice. All poker content is for entertainment purposes only.</p>
   <h2>7. Limitation of Liability</h2>
@@ -8247,7 +8288,7 @@ function renderPrivacyPage() {
   <h2>App Store Review Accounts</h2>
   <p>We may give app store reviewers (Apple, Google) a temporary, revocable sign-in pass for a dedicated test account. Anything a review account posts is visible only to that account and is never shown to other users.</p>
   <h2>Deleting Your Account and Data</h2>
-  <p>Delete your account any time from My ATM &rarr; Delete my account, or at <a href="/account/delete">atmwithnopin.com/account/delete</a>. This permanently deletes your account, your Poker Profile and any older Poker Profiles submitted with your verified email address, the photos uploaded to those profiles, your Fish Tank posts, replies and likes, blocks, the reports you filed and your sessions. Photos are removed from our image storage automatically, usually within an hour, and in any case within 30 days. We keep consent records (above) and anonymous Rail posts (not linked to accounts). You can also email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> to request deletion of a Rail post or any other data.</p>
+  <p>Delete your account any time from My ATM &rarr; Delete my account, or at <a href="/account/delete">www.atmwithnopin.com/account/delete</a>. This permanently deletes your account, your Poker Profile and any older Poker Profiles submitted with your verified email address, the photos uploaded to those profiles, your Fish Tank posts, replies and likes, blocks, the reports you filed and your sessions. Photos are removed from our image storage automatically, usually within an hour, and in any case within 30 days. We keep consent records (above) and anonymous Rail posts (not linked to accounts). You can also email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> to request deletion of a Rail post or any other data.</p>
   <h2>Age</h2>
   <p>ATMNOPIN™ is for adults 21 and older and is not directed to children. We do not knowingly collect data from anyone under 21.</p>
   <h2>Contact</h2>
@@ -8889,9 +8930,9 @@ function renderChroniclePage(chronicle, allChronicles) {
         <div class="share-row">
           <p class="meta">Share this story</p>
           <div class="share-btns">
-            <a class="share-btn" href="https://twitter.com/intent/tweet?text=${encodeURIComponent(chronicle.title + ' — ATMNOPIN™ Chronicles')}&url=${encodeURIComponent('https://atmwithnopin.com/chronicles/' + chronicle.slug)}" target="_blank" rel="noopener">𝕏 Share</a>
-            ${renderNativeShareButton('https://atmwithnopin.com/chronicles/' + chronicle.slug, chronicle.title + ' — ATMNOPIN™ Chronicles')}
-            <button class="share-btn" onclick="navigator.clipboard.writeText('https://atmwithnopin.com/chronicles/${escapeHtml(chronicle.slug)}').then(function(){this.textContent='Copied!';var b=this;setTimeout(function(){b.textContent='Copy Link';},2000);}.bind(this))">Copy Link</button>
+            <a class="share-btn" href="https://twitter.com/intent/tweet?text=${encodeURIComponent(chronicle.title + ' — ATMNOPIN™ Chronicles')}&url=${encodeURIComponent(SITE_ORIGIN + '/chronicles/' + chronicle.slug)}" target="_blank" rel="noopener">𝕏 Share</a>
+            ${renderNativeShareButton(SITE_ORIGIN + '/chronicles/' + chronicle.slug, chronicle.title + ' — ATMNOPIN™ Chronicles')}
+            <button class="share-btn" onclick="navigator.clipboard.writeText('${SITE_ORIGIN}/chronicles/${escapeHtml(chronicle.slug)}').then(function(){this.textContent='Copied!';var b=this;setTimeout(function(){b.textContent='Copy Link';},2000);}.bind(this))">Copy Link</button>
           </div>
         </div>
         <nav class="chron-pg-nav">
@@ -8908,7 +8949,7 @@ function renderChroniclePage(chronicle, allChronicles) {
 
 // ─── POKER WILDLIFE RENDER ──────────────────────────────────────────────────
 
-const WILDLIFE_ORIGIN = 'https://atmwithnopin.com';
+const WILDLIFE_ORIGIN = SITE_ORIGIN;
 const WILDLIFE_BASE_PATH = '/stories/poker-wildlife';
 
 function renderWildlifeMeta(species, canonicalPath) {
@@ -10333,7 +10374,7 @@ function renderTradingCardPage(player) {
   const aiP = player.ai_personality;
   const tagline = (aiP && aiP.status === 'approved' && aiP.tagline) ? aiP.tagline : '';
   const displayChar = player.suit || ((player.nickname || player.name || '?')[0] || '?').toUpperCase();
-  const profileUrl = `https://atmwithnopin.com/players/${player.slug}`;
+  const profileUrl = `${SITE_ORIGIN}/players/${player.slug}`;
 
   return renderLayout(`${player.nickname || player.name} — Poker Trading Card | ATMNOPIN™`, `
     <style>
@@ -10557,7 +10598,7 @@ function renderPlayerProfilePage(player, allPlayers) {
   const others = allPlayers
     .filter((p) => p.id !== player.id && p.status === 'approved' && p.slug !== 'open-seat-tbd')
     .slice(0, 3);
-  const shareUrl = `https://atmwithnopin.com/players/${escapeHtml(player.slug)}`;
+  const shareUrl = `${SITE_ORIGIN}/players/${escapeHtml(player.slug)}`;
   const displayChar = player.suit || ((player.nickname || player.name || '?')[0] || '?').toUpperCase();
   const isOpenSeat = player.slug === 'open-seat-tbd';
   const descText = player.bio || player.biggest_accomplishment || player.funny_story || '';
@@ -14966,6 +15007,13 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
     const { posts, total } = await loadRailPosts({ status: 'approved', page, limit: 20, type: filters.type });
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(renderRailPage(posts, total, page, filters, !!verifyAdmin(req)));
+    logPageVisit(req, pathname);
+    return;
+  }
+
+  if (pathname === '/support') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(renderSupportPage());
     logPageVisit(req, pathname);
     return;
   }

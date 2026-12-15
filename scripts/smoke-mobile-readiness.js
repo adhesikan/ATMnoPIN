@@ -349,6 +349,27 @@ async function main() {
   r = await request('GET', '/community', { cookie: bob.cookie });
   check('composer notes guideline agreement', r.text.includes('By posting you agree to the <a href="/community-guidelines">Community Guidelines</a>'));
 
+  // ─────────────────────────────────────────────────────────────────────────
+  console.log('\nSupport page + canonical host (www; the bare domain has no HTTPS)');
+  r = await request('GET', '/support');
+  check('/support 200 with contact email, deletion, privacy, terms, guidelines', r.status === 200 && r.text.includes('mailto:hello@atmwithnopin.com') && r.text.includes('/account/delete') && r.text.includes('href="/privacy"') && r.text.includes('href="/terms"') && r.text.includes('/community-guidelines'));
+  r = await request('GET', '/support', { ua: APP_UA });
+  check('/support works in-app', r.status === 200 && r.text.includes('Delete my account'));
+  const barePages = ['/', '/blog', '/stories/poker-wildlife', '/community', '/community-wall', '/privacy', '/terms', '/support', '/shop.html', '/account/delete'];
+  for (const pth of barePages) {
+    r = await request('GET', pth);
+    check(`${pth}: no https://atmwithnopin.com links`, !/https?:\/\/atmwithnopin\.com/.test(r.text), (r.text.match(/https?:\/\/atmwithnopin\.com[^"'\s<]*/) || [])[0]);
+  }
+  r = await request('GET', '/stories/poker-wildlife');
+  check('wildlife canonical uses https://www.atmwithnopin.com', r.text.includes('<link rel="canonical" href="https://www.atmwithnopin.com/stories/poker-wildlife"'));
+  const pub = db.prepare("SELECT data FROM player_submissions").all().map((x) => JSON.parse(x.data)).find((d) => d.status === 'approved' && d.slug);
+  if (pub) {
+    r = await request('GET', `/players/${pub.slug}`);
+    check('player page share URL uses www', r.status === 200 && r.text.includes(`https://www.atmwithnopin.com/players/${pub.slug}`) && !/https:\/\/atmwithnopin\.com\/players/.test(r.text));
+  }
+  const shell = require('fs').readFileSync(require('path').join(__dirname, '..', 'app-shell.js'), 'utf8');
+  check('app-shell.js rewrites bare-domain links to www in-app', shell.includes("u.hostname === 'atmwithnopin.com'") && shell.includes("'https://www.atmwithnopin.com' + u.pathname"));
+
   db.close();
   app.server.close();
   console.log(`\n${pass} passed, ${fail} failed`);

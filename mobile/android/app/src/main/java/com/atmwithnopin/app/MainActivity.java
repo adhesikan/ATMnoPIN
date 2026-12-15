@@ -1,6 +1,7 @@
 package com.atmwithnopin.app;
 
 import android.os.Bundle;
+import android.webkit.CookieManager;
 import android.webkit.WebView;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.OnBackPressedCallback;
@@ -28,5 +29,14 @@ public class MainActivity extends BridgeActivity {
                 }
             }
         });
+    }
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        // WebView writes cookies to disk lazily. Flush when the app goes to the
+        // background so a fresh sign-in (atm_session) survives the process being
+        // killed.
+        CookieManager.getInstance().flush();
     }
 }

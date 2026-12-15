@@ -13,8 +13,9 @@ android {
     defaultConfig {
         applicationId "com.atmwithnopin.app"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 1
-        versionName "1.0"
+        // Release builds set these from the environment (mobile-release.yml inputs).
+        versionCode Integer.parseInt(System.getenv("ATM_VERSION_CODE") ?: "1")
+        versionName System.getenv("ATM_VERSION_NAME") ?: "1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -22,8 +23,24 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    // Release signing comes only from the environment (CI secrets or a local
+    // shell), never from committed files. Without ATM_KEYSTORE_FILE the release
+    // build is unsigned (Play App Signing re-signs the upload anyway).
+    signingConfigs {
+        if (System.getenv("ATM_KEYSTORE_FILE")) {
+            release {
+                storeFile file(System.getenv("ATM_KEYSTORE_FILE"))
+                storePassword System.getenv("ATM_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ATM_KEY_ALIAS")
+                keyPassword System.getenv("ATM_KEY_PASSWORD")
+            }
+        }
+    }
     buildTypes {
         release {
+            if (System.getenv("ATM_KEYSTORE_FILE")) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }

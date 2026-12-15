@@ -22,12 +22,20 @@ import type { CapacitorConfig } from "@capacitor/cli";
  * - ci: a local synthetic server on the build runner (https://localhost:3443,
  *   throwaway CA trusted only by the CI simulator).
  *   Never points at production; the CI workflow refuses any other combination.
+ * - ci-android: the same synthetic server seen from the Android emulator
+ *   (https://10.0.2.2:3443, the emulator's alias for the runner). Both entries
+ *   are needed: the host for navigation, host:port for the bridge origin rule.
  */
-const mode = process.env.ATM_MOBILE_MODE === "ci" ? "ci" : "production";
+const MODES = ["production", "ci", "ci-android"] as const;
+type Mode = (typeof MODES)[number];
+const mode: Mode = (MODES as readonly string[]).includes(process.env.ATM_MOBILE_MODE || "")
+  ? (process.env.ATM_MOBILE_MODE as Mode)
+  : "production";
 
-const ALLOWED_HOSTS: Record<typeof mode, string[]> = {
+const ALLOWED_HOSTS: Record<Mode, string[]> = {
   production: ["atmwithnopin.com", "www.atmwithnopin.com"],
   ci: ["localhost"],
+  "ci-android": ["10.0.2.2", "10.0.2.2:3443"],
 };
 
 const config: CapacitorConfig = {

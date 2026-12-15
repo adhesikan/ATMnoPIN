@@ -1,7 +1,12 @@
 # ATM with No PIN: native app builds (Capacitor). Adapted from the Sunfish
 # Mobile Accelerator candidate workflow (JobSafeAI feature/mobile-phase1).
 #
-#   android: production-mode config → verify → debug APK (debug keystore; never launched in CI)
+#   android: production-mode config → verify → debug APK, plus a release APK/AAB
+#            (R8-minified, signed with a throwaway CI key: installable for testing,
+#            never uploadable to Play)
+#   android-emulator: ci-android release build (R8) launched in an Android emulator
+#            against the synthetic server: bridge probe, cross-origin iframe,
+#            cookie persistence across a restart, external navigation, offline screen
 #   ios:     ci-mode config → unsigned Simulator .app → launch smoke test against a
 #            synthetic local server on the runner (temp SQLite, no keys, fetch stubbed):
 #            native-bridge probe (plugin surface, cross-origin iframe, safe areas),
@@ -46,7 +51,7 @@ env:
 
 jobs:
   android:
-    name: Android debug APK (production config)
+    name: Android debug + release builds (production config)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -110,6 +115,132 @@ jobs:
           path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
           if-no-files-found: error
+
+      - name: Release APK + AAB (R8), signed with a throwaway CI key
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          # The key lives 2 days and only on this runner. Builds signed with it are
+          # installable test builds; Play would reject them (wrong upload key).
+          set -euo pipefail
+          ks="$RUNNER_TEMP/ci-throwaway.jks"
+          keytool -genkeypair -keystore "$ks" -storepass ci-throwaway -keypass ci-throwaway -alias ci \
+            -keyalg RSA -keysize 2048 -validity 2 -dname "CN=ATM CI throwaway (not for distribution)"
+          ATM_KEYSTORE_FILE="$ks" ATM_KEYSTORE_PASSWORD=ci-throwaway ATM_KEY_ALIAS=ci ATM_KEY_PASSWORD=ci-throwaway \
+            ./gradlew --no-daemon assembleRelease bundleRelease
+          apk=app/build/outputs/apk/release/app-release.apk
+          aab=app/build/outputs/bundle/release/app-release.aab
+          test -f "$apk" && test -f "$aab"
+          bt="$ANDROID_HOME/build-tools/37.0.0"
+          "$bt"/apksigner verify --print-certs "$apk" | grep -q "ATM CI throwaway" || { echo "::error::release APK not signed"; exit 1; }
+          if "$bt"/aapt2 dump badging "$apk" | grep -q application-debuggable; then echo "::error::release APK is debuggable"; exit 1; fi
+          unzip -p "$apk" assets/public/start-config.js | grep -q '"https://www.atmwithnopin.com/"' || { echo "::error::wrong start URL in release APK"; exit 1; }
+          unzip -l "$aab" | grep -q 'base/assets/public/offline.html' || { echo "::error::offline screen missing from AAB"; exit 1; }
+          cp "$apk" "$RUNNER_TEMP/atmwithnopin-release-ci-signed.apk"
+          cp "$aab" "$RUNNER_TEMP/atmwithnopin-release-ci-signed.aab"
+          ls -la "$RUNNER_TEMP"/atmwithnopin-release-ci-signed.*
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: atmwithnopin-android-release-ci-signed
+          path: |
+            ${{ runner.temp }}/atmwithnopin-release-ci-signed.apk
+            ${{ runner.temp }}/atmwithnopin-release-ci-signed.aab
+          retention-days: 14
+          if-no-files-found: error
+
+  android-emulator:
+    name: Android emulator launch test (ci-android release build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ env.APP_DIR }}/.nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ${{ env.APP_DIR }}/package-lock.json
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/feature/mobile-phase1' }}
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Throwaway TLS CA for the synthetic server (runner + CI build only)
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/tls"; mkdir -p "$d"; cd "$d"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=ATM CI Throwaway CA" -keyout ca.key -out ca.pem \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout leaf.key -out leaf.csr
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:10.0.2.2\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -sha256 -extfile ext.cnf -out leaf.pem
+          rm ca.key leaf.csr
+          echo "CI_TLS_CERT=$d/leaf.pem" >> "$GITHUB_ENV"
+          echo "CI_TLS_KEY=$d/leaf.key" >> "$GITHUB_ENV"
+          echo "CI_CA=$d/ca.pem" >> "$GITHUB_ENV"
+
+      - name: Prepare ci-android config and trust the throwaway CA (runner copy only)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          npm ci
+          node scripts/prepare-www.mjs ci-android
+          ATM_MOBILE_MODE=ci-android npx cap sync android
+          # Never committed: verify-config.mjs production fails on bundled CAs.
+          mkdir -p android/app/src/main/res/raw
+          cp "$CI_CA" android/app/src/main/res/raw/ci_ca.pem
+          sed -i 's#<certificates src="system" />#<certificates src="system" /><certificates src="@raw/ci_ca" />#' android/app/src/main/res/xml/network_security_config.xml
+          grep -q '@raw/ci_ca' android/app/src/main/res/xml/network_security_config.xml
+          node scripts/verify-config.mjs ci-android android
+
+      - name: Build ci-android release APK (R8, throwaway key)
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          set -euo pipefail
+          ks="$RUNNER_TEMP/ci-throwaway.jks"
+          keytool -genkeypair -keystore "$ks" -storepass ci-throwaway -keypass ci-throwaway -alias ci \
+            -keyalg RSA -keysize 2048 -validity 2 -dname "CN=ATM CI throwaway (not for distribution)"
+          chmod +x gradlew
+          ATM_KEYSTORE_FILE="$ks" ATM_KEYSTORE_PASSWORD=ci-throwaway ATM_KEY_ALIAS=ci ATM_KEY_PASSWORD=ci-throwaway \
+            ./gradlew --no-daemon assembleRelease
+          test -f app/build/outputs/apk/release/app-release.apk
+
+      - name: Install site dependencies for the synthetic server
+        run: npm ci
+
+      - name: Emulator launch test
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash mobile/scripts/ci-android-emulator-test.sh mobile/android/app/build/outputs/apk/release/app-release.apk ${{ runner.temp }}/android-smoke
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: atmwithnopin-android-emulator-smoke
+          path: ${{ runner.temp }}/android-smoke
+          retention-days: 14
+          if-no-files-found: ignore
 
   ios:
     name: iOS simulator build (unsigned) + launch smoke
@@ -270,6 +401,7 @@ jobs:
           if grep -q '^FOREIGN GET /external-probe app=1' "$log"; then echo "::error::non-allowed host loaded inside the app WebView"; exit 1; fi
           grep -q '"phase":"external"' "$report" || grep -q '^FOREIGN GET /external-probe' "$log" || { echo "::error::external navigation was never attempted"; exit 1; }
           if grep -q '"phase":"external","still_in_app_page":true' "$report"; then echo "app page stayed in place"; else echo "::warning::no in-app confirmation (app likely backgrounded by Safari)"; fi
+          if grep -v '"phase"' "$report" | head -1 | jq -e '.persist_cookie_before == true' > /dev/null; then echo "cookie survived the restart"; else echo "::warning::cookie set on the first launch was not seen after the restart"; fi
           if grep -q '^FOREIGN GET /external-probe app=0' "$log"; then echo "external link opened in the system browser"; else echo "::warning::system browser request not observed"; fi
 
       - name: Offline screen test (server stopped)

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /*
- * CI-only synthetic ATM server for the iOS simulator launch test.
+ * CI-only synthetic ATM server for the iOS simulator and Android emulator
+ * launch tests.
  *
  * Boots server.js on PORT (default 3000) against a throwaway SQLite file with
  * synthetic data only. Never production: DATABASE_URL and every third-party
@@ -22,7 +23,9 @@
  * HTTPS (CI_TLS_CERT + CI_TLS_KEY, PEM paths): Capacitor on iOS only trusts
  * allowNavigation hosts over https, so CI serves the site on HTTPS_PORT
  * (default 3443) and the foreign origin over https too, with a throwaway CA
- * created on the runner and installed only in the CI simulator.
+ * created on the runner and installed only in the CI simulator (iOS) or
+ * trusted through a debug-only network-security override in the CI build's
+ * runner copy (Android emulator, which reaches the runner as 10.0.2.2).
  */
 const fs = require('fs');
 const os = require('os');
@@ -65,6 +68,10 @@ iframe{width:10px;height:10px;border:0}</style></head>
 <script>
 (function () {
   var R = { href: location.href };
+  // Cookie persistence across an app restart (Android flushes cookies on pause):
+  // the first launch sets it, later launches report whether it survived.
+  R.persist_cookie_before = /(^|; )atm_ci_persist=1/.test(document.cookie);
+  document.cookie = 'atm_ci_persist=1; Max-Age=86400; Path=/; Secure; SameSite=Lax';
   var C = window.Capacitor;
   var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
   function err(e) { return String((e && (e.code || e.message)) || e); }

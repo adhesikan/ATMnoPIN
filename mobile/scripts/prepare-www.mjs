@@ -4,6 +4,7 @@
 //                working HTTPS, only an http → www redirect at the registrar)
 //   ci         → https://localhost:3443/__ci/bridge (synthetic local server on the CI
 //                runner; its bridge-probe page runs native-bridge checks, then opens /)
+//   ci-android → https://10.0.2.2:3443/__ci/bridge (the same server from the Android emulator)
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -11,6 +12,7 @@ import path from "node:path";
 const START_URLS = {
   production: "https://www.atmwithnopin.com/",
   ci: "https://localhost:3443/__ci/bridge",
+  "ci-android": "https://10.0.2.2:3443/__ci/bridge",
 };
 const mode = process.argv[2] || "production";
 if (!Object.hasOwn(START_URLS, mode)) {

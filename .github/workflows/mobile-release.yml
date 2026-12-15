@@ -1,0 +1,229 @@
+# ATM with No PIN: signed store builds (manual, main only).
+#
+#   android: production config → signed AAB with the Play UPLOAD key → workflow artifact.
+#            Upload it in Play Console (Internal testing). The first upload must be
+#            manual anyway; Play App Signing holds the real app-signing key.
+#   ios:     production config → archive signed by Xcode automatic signing (App Store
+#            Connect API key) → upload to App Store Connect → appears in TestFlight.
+#
+# Runs only when dispatched by hand on main, and only after the owner has added
+# the secrets below (Settings → Secrets and variables → Actions). Missing secrets
+# stop the job before anything is built. Never runs on push. Never submits for
+# review: submission is done by a person in App Store Connect / Play Console.
+#
+# Android secrets: ANDROID_UPLOAD_KEYSTORE_BASE64, ANDROID_UPLOAD_KEYSTORE_PASSWORD,
+#                  ANDROID_UPLOAD_KEY_ALIAS, ANDROID_UPLOAD_KEY_PASSWORD
+# iOS secrets:     APPLE_TEAM_ID, ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8_BASE64
+#                  (App Store Connect API key with the App Manager role)
+name: Mobile release (signed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Which store build"
+        type: choice
+        options: [android, ios, both]
+        default: both
+      version_name:
+        description: "Version shown to users (iOS MARKETING_VERSION / Android versionName), e.g. 1.0.0"
+        type: string
+        required: true
+      build_number:
+        description: "Build number, must increase every upload (iOS CURRENT_PROJECT_VERSION / Android versionCode)"
+        type: string
+        required: true
+      ios_runner:
+        description: "Runner label for the iOS job (Capacitor 9 needs Xcode 27)"
+        type: string
+        default: xcode-27
+      xcode_version:
+        description: "Xcode version on that runner"
+        type: string
+        default: "27.1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-release
+  cancel-in-progress: false
+
+env:
+  APP_DIR: mobile
+  JAVA_VERSION: "21"
+  NPM_CONFIG_FUND: "false"
+  NPM_CONFIG_AUDIT: "false"
+
+jobs:
+  guard:
+    name: Guard (main only, valid version)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check branch and inputs
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::Release builds run only from main (got $GITHUB_REF)"; exit 1; }
+          [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::version_name must look like 1.0 or 1.0.0"; exit 1; }
+          [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "::error::build_number must be a positive integer"; exit 1; }
+
+  android:
+    name: Android signed AAB (upload key)
+    needs: guard
+    if: ${{ inputs.platform == 'android' || inputs.platform == 'both' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Required secrets present
+        env:
+          A: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+          B: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_PASSWORD }}
+          C: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+          D: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$A" ] || missing="$missing ANDROID_UPLOAD_KEYSTORE_BASE64"
+          [ -n "$B" ] || missing="$missing ANDROID_UPLOAD_KEYSTORE_PASSWORD"
+          [ -n "$C" ] || missing="$missing ANDROID_UPLOAD_KEY_ALIAS"
+          [ -n "$D" ] || missing="$missing ANDROID_UPLOAD_KEY_PASSWORD"
+          [ -z "$missing" ] || { echo "::error::Missing repository secrets:$missing (see docs/mobile/STORE-RELEASE.md)"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ env.APP_DIR }}/.nvmrc
+          cache: npm
+          cache-dependency-path: ${{ env.APP_DIR }}/package-lock.json
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Production config
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npm ci
+          node scripts/prepare-www.mjs production
+          npx cap sync android
+          node scripts/verify-config.mjs production android
+
+      - name: Build signed AAB
+        working-directory: ${{ env.APP_DIR }}/android
+        env:
+          KS_B64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+          ATM_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_PASSWORD }}
+          ATM_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+          ATM_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
+          ATM_VERSION_NAME: ${{ inputs.version_name }}
+          ATM_VERSION_CODE: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          export ATM_KEYSTORE_FILE="$RUNNER_TEMP/upload.jks"
+          echo "$KS_B64" | base64 -d > "$ATM_KEYSTORE_FILE"
+          chmod +x gradlew
+          ./gradlew --no-daemon bundleRelease
+          rm -f "$ATM_KEYSTORE_FILE"
+          aab=app/build/outputs/bundle/release/app-release.aab
+          jarsigner -verify "$aab" | grep -q "jar verified" || { echo "::error::AAB is not signed"; exit 1; }
+          unzip -p "$aab" base/assets/public/start-config.js | grep -q '"https://www.atmwithnopin.com/"' || { echo "::error::wrong start URL"; exit 1; }
+          cp "$aab" "$RUNNER_TEMP/atmwithnopin-${ATM_VERSION_NAME}-${ATM_VERSION_CODE}.aab"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: atmwithnopin-android-${{ inputs.version_name }}-${{ inputs.build_number }}-aab
+          path: ${{ runner.temp }}/atmwithnopin-*.aab
+          retention-days: 30
+          if-no-files-found: error
+
+  ios:
+    name: iOS archive → App Store Connect (TestFlight)
+    needs: guard
+    if: ${{ inputs.platform == 'ios' || inputs.platform == 'both' }}
+    runs-on: ${{ inputs.ios_runner || 'xcode-27' }}
+    timeout-minutes: 60
+    env:
+      XCODE_APP: /Applications/Xcode_${{ inputs.xcode_version || '27.1' }}.app
+    steps:
+      - name: Required secrets present
+        env:
+          A: ${{ secrets.APPLE_TEAM_ID }}
+          B: ${{ secrets.ASC_KEY_ID }}
+          C: ${{ secrets.ASC_ISSUER_ID }}
+          D: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          missing=""
+          [ -n "$A" ] || missing="$missing APPLE_TEAM_ID"
+          [ -n "$B" ] || missing="$missing ASC_KEY_ID"
+          [ -n "$C" ] || missing="$missing ASC_ISSUER_ID"
+          [ -n "$D" ] || missing="$missing ASC_KEY_P8_BASE64"
+          [ -z "$missing" ] || { echo "::error::Missing repository secrets:$missing (see docs/mobile/STORE-RELEASE.md)"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ env.APP_DIR }}/.nvmrc
+          cache: npm
+          cache-dependency-path: ${{ env.APP_DIR }}/package-lock.json
+
+      - name: Select pinned Xcode
+        run: |
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - name: Production config
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npm ci
+          node scripts/prepare-www.mjs production
+          npx cap sync ios
+          node scripts/verify-config.mjs production ios
+
+      - name: Archive and upload to App Store Connect
+        working-directory: ${{ env.APP_DIR }}/ios/App
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+          VERSION_NAME: ${{ inputs.version_name }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          echo "$ASC_KEY_P8_BASE64" | base64 -d > "$key"
+          auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          xcodebuild -project App.xcodeproj -scheme App -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
+            MARKETING_VERSION="$VERSION_NAME" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            "${auth[@]}" archive > "$RUNNER_TEMP/archive.log" 2>&1 || { grep -E 'error:' "$RUNNER_TEMP/archive.log" | head -40; tail -40 "$RUNNER_TEMP/archive.log"; exit 1; }
+          /usr/libexec/PlistBuddy -c "Clear dict" \
+            -c "Add :method string app-store-connect" -c "Add :destination string upload" \
+            -c "Add :teamID string $TEAM_ID" -c "Add :signingStyle string automatic" \
+            -c "Add :manageAppVersionAndBuildNumber bool false" -c "Add :uploadSymbols bool true" \
+            "$RUNNER_TEMP/ExportOptions.plist"
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
+            "${auth[@]}" > "$RUNNER_TEMP/export.log" 2>&1 || { tail -60 "$RUNNER_TEMP/export.log"; exit 1; }
+          rm -f "$key"
+          grep -E "Upload succeeded|EXPORT SUCCEEDED|Uploaded" "$RUNNER_TEMP/export.log" || tail -20 "$RUNNER_TEMP/export.log"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: atmwithnopin-ios-release-logs
+          path: |
+            ${{ runner.temp }}/archive.log
+            ${{ runner.temp }}/export.log
+          retention-days: 30
+          if-no-files-found: ignore

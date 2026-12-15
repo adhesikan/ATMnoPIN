@@ -5,8 +5,13 @@
  * In the app, atmwithnopin.com pages run in the WebView with Capacitor's
  * injected bridge (window.Capacitor). There is no bundler, so plugins are
  * called through Capacitor.nativePromise(plugin, method, options). The native
- * side only answers https://atmwithnopin.com (server.allowNavigation) and the
- * bundled launcher, and Share is the only plugin installed.
+ * side only answers the atmwithnopin.com hosts over https (server.allowNavigation)
+ * and the bundled launcher, and Share is the only plugin installed.
+ *
+ * The bare domain (atmwithnopin.com) has no working HTTPS, only an http
+ * redirect at the registrar. Links to it (old shares, user posts) are rewritten
+ * to https://www.atmwithnopin.com before they load, so they never end on the
+ * offline screen.
  *
  * Presentation only: nothing here grants access to anything. Auth and
  * authorization are the same server-side checks as on the web.
@@ -38,6 +43,17 @@
           dialogTitle: 'Share',
         }).catch(function () {});
         return;
+      }
+
+      // Bare-domain links → www (see header). Any scheme, any target.
+      var bare = el.closest('a[href]');
+      if (bare) {
+        try {
+          var u = new URL(bare.getAttribute('href'), location.href);
+          if ((u.protocol === 'https:' || u.protocol === 'http:') && u.hostname === 'atmwithnopin.com') {
+            bare.setAttribute('href', 'https://www.atmwithnopin.com' + u.pathname + u.search + u.hash);
+          }
+        } catch (_) {}
       }
 
       // Same-site links with target=_blank stay in the app. Other sites open in

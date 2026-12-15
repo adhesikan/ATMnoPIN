@@ -1,5 +1,5 @@
 // Fails (exit 1) unless the synced native projects match the expected mode.
-//   node scripts/verify-config.mjs [production|ci] [all|android|ios]   (defaults: production all)
+//   node scripts/verify-config.mjs [production|ci|ci-android] [all|android|ios]   (defaults: production all)
 // The platform argument limits which synced capacitor.config.json files are
 // required (a CI job syncs one platform); committed native files are always checked.
 // Run after `cap sync`. CI runs it for both platforms before building.
@@ -17,6 +17,7 @@ if (!["all", "android", "ios"].includes(platformArg)) {
 const EXPECT = {
   production: { start: "https://www.atmwithnopin.com/", hosts: ["atmwithnopin.com", "www.atmwithnopin.com"] },
   ci: { start: "https://localhost:3443/__ci/bridge", hosts: ["localhost"] },
+  "ci-android": { start: "https://10.0.2.2:3443/__ci/bridge", hosts: ["10.0.2.2", "10.0.2.2:3443"] },
 }[mode];
 if (!EXPECT) {
   console.error(`Unknown mode "${mode}"`);
@@ -90,7 +91,9 @@ if (platformArg !== "ios" && existsSync(androidPlugins)) {
 }
 check(!/capacitor-app/.test(read("android/capacitor.settings.gradle") + read("android/app/capacitor.build.gradle")), "android: no @capacitor/app module");
 check(!/CapacitorApp/.test(read("ios/App/CapApp-SPM/Package.swift")), "ios: no CapacitorApp package");
-check(/OnBackPressedCallback/.test(read("android/app/src/main/java/com/atmwithnopin/app/MainActivity.java")), "android: back handled natively in MainActivity");
+const mainActivity = read("android/app/src/main/java/com/atmwithnopin/app/MainActivity.java");
+check(/OnBackPressedCallback/.test(mainActivity), "android: back handled natively in MainActivity");
+check(/CookieManager\.getInstance\(\)\.flush\(\)/.test(mainActivity) && /onPause/.test(mainActivity), "android: session cookies flushed to disk on pause");
 check(!/['"]App['"]/.test(readFileSync(path.join(root, "..", "app-shell.js"), "utf8")), "app-shell.js calls no App plugin");
 
 // iPhone-only initial iOS release
@@ -106,6 +109,12 @@ check(/networkSecurityConfig="@xml\/network_security_config"/.test(manifest), "a
 const nsc = read("android/app/src/main/res/xml/network_security_config.xml");
 check(/cleartextTrafficPermitted="false"/.test(nsc) && !/cleartextTrafficPermitted="true"/.test(nsc), "android: NSC forbids cleartext");
 check(!/src="user"/.test(nsc), "android: NSC does not trust user CAs");
+if (mode === "production") {
+  check(!/debug-overrides|@raw\//.test(nsc), "android: no debug-overrides or bundled CAs in production");
+}
+const gradle = read("android/app/build.gradle");
+check(/minifyEnabled true/.test(gradle), "android: release build is minified (R8)");
+check(!/storePassword\s+['"]/.test(gradle) && !/keyPassword\s+['"]/.test(gradle), "android: no signing passwords committed in build.gradle");
 
 // iOS plist hardening
 const plist = read("ios/App/App/Info.plist");
