@@ -84,7 +84,7 @@ function raw(method, rawPath, { body, headers = {} } = {}) {
 
     console.log('\nStatic allowlist: internal files never served');
     const blocked = [
-      '/server.js', '/package.json', '/package-lock.json', '/.env.example', '/.env', '/CLAUDE.md', '/README.md',
+      '/server.js', '/package.json', '/package-lock.json', '/.env.example', '/.env', '/.dockerignore', '/CLAUDE.md', '/README.md',
       '/data/blog-posts.sqlite', '/data/blog-posts.json', '/node_modules/pg/package.json',
       '/scripts/smoke-security-hotfix.js', '/.git/config', '/.git/HEAD', '/.DS_Store',
       '/%2e%2e/%2e%2e/etc/passwd', '/../../etc/passwd', '/..%2f..%2fetc/passwd', '/.%2e/.%2e/proc/self/environ',

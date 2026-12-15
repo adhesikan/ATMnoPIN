@@ -6,7 +6,7 @@ Nothing here has been run against production. Every production step needs the ow
 
 | Branch | Base | Purpose | Ships when |
 |---|---|---|---|
-| `hotfix/static-allowlist-admin-ratelimit` | `main` @ 9294f44 | Stop serving internal files; rate-limit and constant-time admin login; placeholder `.env.example` | **First**, on its own, as soon as approved. Runbook: `docs/security/HOTFIX-2026-12-static-files-admin-login.md` (on the hotfix branch) |
+| `hotfix/static-allowlist-admin-ratelimit` | `main` @ 9294f44 | Stop serving internal files; rate-limit and constant-time admin login; placeholder `.env.example` | **Deployed 2026-12-15** (see Production history). Runbook: `docs/security/HOTFIX-2026-12-static-files-admin-login.md` |
 | `feature/mobile-phase1` | `main` + hotfix merged in (commit 9777ed6) | Server changes for the apps + `mobile/` + CI | **Second**, after the hotfix is live, legal review is done and the store accounts exist |
 
 ### Reconciliation
@@ -15,6 +15,18 @@ Nothing here has been run against production. Every production step needs the ow
 2. After the hotfix merges to `main`: `git checkout feature/mobile-phase1 && git merge origin/main` should be conflict-free (same commits). Re-run the suites.
 3. If the hotfix changes during review, merge the hotfix branch into the feature branch again (never rebase either branch; no history rewrites).
 4. The feature branch is then merged to `main` with `--no-ff` (or a PR), so each can be reverted independently.
+
+## Production history
+
+| When (UTC) | main commit | Railway deployment | Result |
+|---|---|---|---|
+| 2026-09-26 | 9294f44 | 468c2ff2 | Railpack 0.40.0, success (pre-hotfix) |
+| 2026-12-15 01:23 | 950dbb7 (hotfix merge) | b0c94642 | **Build failed**: Railpack 0.46.1 bug (below). Production stayed on 468c2ff2 |
+| 2026-12-15 01:50 | a205613 (`.dockerignore`) | e2b7f174 | Success. Hotfix live; internal files 404; admin login limited |
+
+**Railpack 0.46 build failure.** `node_modules/` is committed to git. Railpack ≥ 0.46 adds a default `node_modules` exclude but scans for `**/patches` before applying it, found `node_modules/better-sqlite3/deps/patches` and emitted a `COPY` that the build context no longer contained ("not found"). A root `.dockerignore` containing `node_modules` is applied before scanning, so the plan no longer references it. **Keep `.dockerignore`.** Long-term cleanup: stop tracking `node_modules/` in git (it includes a macOS `better-sqlite3` binary that must never reach the Linux image).
+
+**Production URL:** the Railway service answers on `https://www.atmwithnopin.com`. The bare domain `atmwithnopin.com` is a Namecheap redirect that only works over http (https times out); fixing it is a DNS change for the owner.
 
 ## What deploying the feature branch changes for the live website
 
@@ -60,9 +72,9 @@ Note the active Railway deployment (commit) before pushing.
 
 ```sh
 for p in / /blog /stories/poker-wildlife /community /community-wall /login /terms /privacy /community-guidelines /account/delete; do
-  printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://atmwithnopin.com$p")"; done   # 200 (or 302 for /account/delete)
+  printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://www.atmwithnopin.com$p")"; done   # 200 (or 302 for /account/delete)
 for p in /server.js /package.json /.env.example /mobile/package.json /docs/mobile/RELEASE.md; do
-  printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://atmwithnopin.com$p")"; done   # 404
+  printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://www.atmwithnopin.com$p")"; done   # 404
 ```
 
 Then with your own account: sign in, accept the updated Terms, then post, reply and like once (delete the test post from admin afterwards), open `/admin` → Reports (photo cleanup and review access sections render). Railway logs: `ATM is open on port`, no `[saveSubmissions]` errors, no 5xx spike.
