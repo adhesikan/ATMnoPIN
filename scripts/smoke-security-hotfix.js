@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
  * Security hotfix regression test: static-file allowlist, admin login rate
- * limiting, constant-time admin checks and placeholder-only .env.example.
+ * limiting, constant-time admin checks and an empty, never-loaded .env.example.
  *
  * Self-contained: loads server.js as a module against a throwaway SQLite
  * database, listens on an ephemeral port and sends raw HTTP requests (paths
@@ -131,8 +131,9 @@ function raw(method, rawPath, { body, headers = {} } = {}) {
     console.log('\nCommitted example configuration');
     const envExample = fs.readFileSync(path.join(ROOT, '.env.example'), 'utf8');
     const val = (k) => ((envExample.match(new RegExp(`^${k}=(.*)$`, 'm')) || [])[1] || '').trim();
-    check('.env.example ADMIN_EMAIL is a placeholder (example.com)', /@example\.com$/.test(val('ADMIN_EMAIL')));
-    check('.env.example ADMIN_PASSWORD is a placeholder', /^change-me/.test(val('ADMIN_PASSWORD')));
+    check('.env.example ADMIN_EMAIL is empty', val('ADMIN_EMAIL') === '');
+    check('.env.example ADMIN_PASSWORD is empty', val('ADMIN_PASSWORD') === '');
+    check('server.js does not load .env.example', !/loadEnvFile\([^)]*\.env\.example/.test(fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8')));
     check('.env.example has no ADMIN_PASSWORD_HASH value', val('ADMIN_PASSWORD_HASH') === '');
     check('.env.example has no real-looking mailbox', !/@(gmail|yahoo|outlook|hotmail|icloud)\./i.test(envExample));
     for (const k of ['OPENAI_API_KEY', 'RESEND_API_KEY', 'CLOUDINARY_UPLOAD_PRESET', 'DATABASE_URL']) {

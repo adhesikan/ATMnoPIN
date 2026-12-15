@@ -25,12 +25,18 @@ function loadEnvFile(filePath) {
   }
 }
 
-loadEnvFile(path.join(__dirname, '.env'));
-loadEnvFile(path.join(__dirname, '.env.example'));
+// Runtime configuration comes from the real environment. A local, uncommitted
+// `.env` is read for development only (never on Railway / NODE_ENV=production).
+// `.env.example` is documentation and is NEVER loaded: it is committed to a
+// public repo, so anything in it is publicly known (see
+// docs/security/HOTFIX-2026-12-admin-auth-config.md).
+function envFileLoadingAllowed(env = process.env) {
+  if (String(env.NODE_ENV || '').toLowerCase() === 'production') return false;
+  if (env.RAILWAY_ENVIRONMENT || env.RAILWAY_PROJECT_ID || env.RAILWAY_SERVICE_ID) return false;
+  return true;
+}
+if (envFileLoadingAllowed()) loadEnvFile(path.join(__dirname, '.env'));
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL || '';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
-const ADMIN_PASSWORD_HASH = process.env.ADMIN_PASSWORD_HASH || '';
 
 const mimeTypes = {
   '.html': 'text/html',
@@ -9696,7 +9702,65 @@ function renderAIProfileGeneratorPage(error) {
     </script>`);
 }
 
+// ── Admin authentication configuration ──
+// The single /admin account is defined only by real environment variables:
+//   ADMIN_EMAIL          the sign-in email (compared case-insensitively)
+//   ADMIN_PASSWORD_HASH  lowercase/uppercase hex SHA-256 of the password
+//   ADMIN_PASSWORD       plaintext, LOCAL DEVELOPMENT ONLY; ignored in production
+// Anything missing, malformed or known to be public fails closed: admin
+// sign-in is disabled (503) and no admin session is accepted. The rest of the
+// site keeps running.
+const ADMIN_SESSION_TTL_SECONDS = 8 * 60 * 60;
+// SHA-256 of the empty string and of every ADMIN_PASSWORD value ever committed
+// to the public repo's .env.example. These passwords are public; never accept them.
+const ADMIN_PASSWORD_HASH_DENYLIST = new Set([
+  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+  '020f29d57d1a8aba83f8dd3cb8e35df82dfff3dbceec523d7bdb9fbc39ac6381',
+  'fb969449cd1f49b568e7c86ddc6448e13f771ccfae74c848b80dd7ac43a24a20',
+]);
+const ADMIN_EMAIL_PLACEHOLDERS = new Set(['admin@example.com']);
+
+function resolveAdminAuthConfig(env = process.env, production = isProductionEnv()) {
+  const disabled = (reason) => ({ enabled: false, reason, mode: null, email: '' });
+  const email = String(env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const rawHash = String(env.ADMIN_PASSWORD_HASH || '').trim();
+  const plain = String(env.ADMIN_PASSWORD || '');
+  if (!email) return disabled('ADMIN_EMAIL is not set');
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return disabled('ADMIN_EMAIL is not a valid email address');
+  if (production && ADMIN_EMAIL_PLACEHOLDERS.has(email)) return disabled('ADMIN_EMAIL is a published placeholder');
+  if (rawHash) {
+    if (!/^[0-9a-f]{64}$/i.test(rawHash)) return disabled('ADMIN_PASSWORD_HASH must be a 64-character hex SHA-256 digest');
+    const passwordHash = rawHash.toLowerCase();
+    if (ADMIN_PASSWORD_HASH_DENYLIST.has(passwordHash)) return disabled('ADMIN_PASSWORD_HASH is the hash of an empty or published password');
+    return { enabled: true, reason: '', mode: 'sha256', email, passwordHash };
+  }
+  if (production) {
+    return disabled(plain
+      ? 'ADMIN_PASSWORD_HASH is required in production (plaintext ADMIN_PASSWORD is ignored)'
+      : 'ADMIN_PASSWORD_HASH is not set');
+  }
+  if (!plain) return disabled('neither ADMIN_PASSWORD_HASH nor ADMIN_PASSWORD is set');
+  if (ADMIN_PASSWORD_HASH_DENYLIST.has(hash(plain))) return disabled('ADMIN_PASSWORD is a published password');
+  return { enabled: true, reason: '', mode: 'plaintext-dev', email, password: plain };
+}
+
+// The environment does not change while the process runs; resolve once.
+let adminAuthConfig = null;
+function getAdminAuthConfig() {
+  if (!adminAuthConfig) adminAuthConfig = resolveAdminAuthConfig();
+  return adminAuthConfig;
+}
+
+function buildAdminSessionCookie(token) {
+  return `admin_session=${token}; HttpOnly; Path=/; Max-Age=${ADMIN_SESSION_TTL_SECONDS}; SameSite=Strict${isProductionEnv() ? '; Secure' : ''}`;
+}
+
+function buildAdminLogoutCookie() {
+  return `admin_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict${isProductionEnv() ? '; Secure' : ''}`;
+}
+
 function verifyAdmin(req) {
+  if (!getAdminAuthConfig().enabled) return null; // fail closed
   const cookie = req.headers.cookie || '';
   const match = cookie.match(/admin_session=([^;]+)/);
   if (!match) return null;
@@ -9715,10 +9779,15 @@ function safeEqualString(a, b) {
   return crypto.timingSafeEqual(da, db);
 }
 
-function checkPassword(password) {
-  if (typeof password !== 'string' || !password) return false;
-  if (ADMIN_PASSWORD_HASH) return safeEqualString(hash(password), ADMIN_PASSWORD_HASH);
-  if (ADMIN_PASSWORD) return safeEqualString(password, ADMIN_PASSWORD);
+function checkAdminEmail(email, config = getAdminAuthConfig()) {
+  if (!config.enabled || typeof email !== 'string' || !email) return false;
+  return safeEqualString(email.trim().toLowerCase(), config.email);
+}
+
+function checkPassword(password, config = getAdminAuthConfig()) {
+  if (!config.enabled || typeof password !== 'string' || !password) return false;
+  if (config.mode === 'sha256') return safeEqualString(hash(password), config.passwordHash);
+  if (config.mode === 'plaintext-dev') return safeEqualString(password, config.password);
   return false;
 }
 
@@ -12149,6 +12218,13 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/admin/login' && req.method === 'POST') {
     try {
+      // Fail closed: without valid admin configuration nobody can sign in.
+      const adminAuth = getAdminAuthConfig();
+      if (!adminAuth.enabled) {
+        res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ error: 'Admin sign-in is not configured.' }));
+        return;
+      }
       // Brute-force protection: failed attempts are limited per client IP and
       // globally (the global cap also covers spoofed X-Forwarded-For values).
       const loginIp = getAuthClientIp(req);
@@ -12163,8 +12239,8 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Email and password are required.' }));
         return;
       }
-      const emailOk = !!ADMIN_EMAIL && safeEqualString(String(body.email), ADMIN_EMAIL);
-      const passwordOk = checkPassword(body.password);
+      const emailOk = checkAdminEmail(String(body.email), adminAuth);
+      const passwordOk = checkPassword(String(body.password), adminAuth);
       if (!emailOk || !passwordOk) {
         authRateRecord('admin_login_ip', loginIp);
         authRateRecord('admin_login_global', 'all');
@@ -12173,9 +12249,9 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Invalid admin credentials.' }));
         return;
       }
-      const token = crypto.randomUUID();
-      sessions.set(token, { email: body.email, expiresAt: Date.now() + 1000 * 60 * 60 * 8 });
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': `admin_session=${token}; HttpOnly; Path=/; Max-Age=28800; SameSite=Lax` });
+      const token = crypto.randomBytes(32).toString('base64url');
+      sessions.set(token, { email: adminAuth.email, expiresAt: Date.now() + ADMIN_SESSION_TTL_SECONDS * 1000 });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': buildAdminSessionCookie(token) });
       res.end(JSON.stringify({ ok: true }));
     } catch (error) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -12188,7 +12264,7 @@ const server = http.createServer(async (req, res) => {
     const cookie = req.headers.cookie || '';
     const match = cookie.match(/admin_session=([^;]+)/);
     if (match) sessions.delete(match[1]);
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'admin_session=; Path=/; Max-Age=0' });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': buildAdminLogoutCookie() });
     res.end(JSON.stringify({ ok: true }));
     return;
   }
@@ -12209,7 +12285,7 @@ const server = http.createServer(async (req, res) => {
             <label>Email<input id="email" type="email" placeholder="admin@atmwithnopin.com" /></label>
             <label>Password<input id="password" type="password" /></label>
             <button id="loginBtn">Sign in</button>
-            <div class="notice" id="loginStatus">Set ADMIN_EMAIL and ADMIN_PASSWORD_HASH (or ADMIN_PASSWORD) before logging in.</div>
+            <div class="notice" id="loginStatus">Sign in with the admin account.</div>
           </div>
           <script>
             document.getElementById('loginBtn').addEventListener('click', async () => {
@@ -13795,6 +13871,9 @@ async function seedDefaultSubmissions() {
 }
 
 async function start() {
+  const adminAuth = getAdminAuthConfig();
+  if (adminAuth.enabled) console.log(`[admin] sign-in enabled (${adminAuth.mode})`);
+  else console.warn(`[admin] sign-in DISABLED: ${adminAuth.reason}`);
   await initializeDatabase();
   await migrateLegacyPosts();
   await seedDefaultPosts();
@@ -13819,6 +13898,13 @@ if (require.main === module) {
 module.exports = {
   isPublicStaticPath,
   checkPassword,
+  checkAdminEmail,
+  resolveAdminAuthConfig,
+  getAdminAuthConfig,
+  envFileLoadingAllowed,
+  buildAdminSessionCookie,
+  buildAdminLogoutCookie,
+  ADMIN_PASSWORD_HASH_DENYLIST,
   initializeDatabase,
   safeLocalNextPath,
   USER_SESSION_COOKIE,

@@ -63,8 +63,9 @@ function startServer(extraEnv = {}) {
         SQLITE_DB_FILE: DB_FILE,
         DATABASE_URL: '',
         ADMIN_EMAIL,
-        ADMIN_PASSWORD,
-        ADMIN_PASSWORD_HASH: '',
+        // Production (Phase C) requires the SHA-256 hash; it works in dev too.
+        ADMIN_PASSWORD: '',
+        ADMIN_PASSWORD_HASH: require('crypto').createHash('sha256').update(ADMIN_PASSWORD).digest('hex'),
         CLOUDINARY_CLOUD_NAME: '',
         CLOUDINARY_UPLOAD_PRESET: '',
         ...extraEnv,
