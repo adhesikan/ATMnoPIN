@@ -43,10 +43,21 @@ adb reverse tcp:3001 tcp:3001   # foreign origin https://127.0.0.1:3001 → runn
 adb install -r "$APK"
 adb logcat -c || true
 
+# A freshly booted emulator may not have networking yet: the app would (correctly)
+# show the offline screen. Wait until the emulator reaches the runner host.
+for _ in $(seq 1 90); do
+  adb shell dumpsys connectivity 2>/dev/null | grep -q 'VALIDATED\|state: CONNECTED' && adb shell ping -c 1 -W 1 10.0.2.2 > /dev/null 2>&1 && break
+  sleep 1
+done
+
 echo "=== 1. Bridge probe ==="
 start_server ""
 launch
-wait_for "$OUT/bridge-report.jsonl" '"href"' 90 || err "bridge probe did not report"
+if ! wait_for "$OUT/bridge-report.jsonl" '"href"' 45; then
+  echo "::notice::no probe report after 45s; relaunching once (emulator network warm-up)"
+  launch
+  wait_for "$OUT/bridge-report.jsonl" '"href"' 60 || err "bridge probe did not report"
+fi
 wait_for "$OUT/requests.log" '^GET /app-shell.js app=1' 30 || true
 sleep 4
 shot android-home
