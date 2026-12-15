@@ -7,7 +7,8 @@ Nothing here has been run against production. Every production step needs the ow
 | Branch | Base | Purpose | Ships when |
 |---|---|---|---|
 | `hotfix/static-allowlist-admin-ratelimit` | `main` @ 9294f44 | Stop serving internal files; rate-limit and constant-time admin login; placeholder `.env.example` | **Deployed 2026-12-15** (see Production history). Runbook: `docs/security/HOTFIX-2026-12-static-files-admin-login.md` |
-| `feature/mobile-phase1` | `main` + hotfix merged in (commit 9777ed6) | Server changes for the apps + `mobile/` + CI | **Second**, after the hotfix is live, legal review is done and the store accounts exist |
+| `hotfix/admin-auth-config` | `main` @ a205613 | Never load `.env.example`; production requires `ADMIN_EMAIL` + `ADMIN_PASSWORD_HASH` and fails closed; `Secure`/`SameSite=Strict` admin cookie | **Next**, alone, after approval. Runbook + audit review: `docs/security/HOTFIX-2026-12-admin-auth-config.md` |
+| `feature/mobile-phase1` | `main` + both hotfixes merged in | Server changes for the apps + `mobile/` + CI | **Last**, after both hotfixes are live, legal review is done and the store accounts exist |
 
 ### Reconciliation
 
@@ -23,12 +24,17 @@ Nothing here has been run against production. Every production step needs the ow
 | 2026-09-26 | 9294f44 | 468c2ff2 | Railpack 0.40.0, success (pre-hotfix) |
 | 2026-12-15 01:23 | 950dbb7 (hotfix merge) | b0c94642 | **Build failed**: Railpack 0.46.1 bug (below). Production stayed on 468c2ff2 |
 | 2026-12-15 01:50 | a205613 (`.dockerignore`) | e2b7f174 | Success. Hotfix live; internal files 404; admin login limited |
+| 2026-12-15 03:38 | a205613 (owner set admin variables in Railway) | 04c0401f | Success. Admin login no longer falls back to the public `.env.example` values |
 
 **Railpack 0.46 build failure.** `node_modules/` is committed to git. Railpack ≥ 0.46 adds a default `node_modules` exclude but scans for `**/patches` before applying it, found `node_modules/better-sqlite3/deps/patches` and emitted a `COPY` that the build context no longer contained ("not found"). A root `.dockerignore` containing `node_modules` is applied before scanning, so the plan no longer references it. **Keep `.dockerignore`.** Long-term cleanup: stop tracking `node_modules/` in git (it includes a macOS `better-sqlite3` binary that must never reach the Linux image).
+
+**Admin credentials.** Until 03:38 UTC on 2026-12-15, production had no admin variables in Railway and `server.js` filled them from the committed, public `.env.example`. The owner has since set `ADMIN_EMAIL`, `ADMIN_PASSWORD_HASH` and a junk `ADMIN_PASSWORD` in Railway. `hotfix/admin-auth-config` removes the fallback; **keep those variables set**, or admin sign-in is disabled (the website keeps working).
 
 **Production URL:** the Railway service answers on `https://www.atmwithnopin.com`. The bare domain `atmwithnopin.com` is a Namecheap redirect that only works over http (https times out); fixing it is a DNS change for the owner.
 
 ## What deploying the feature branch changes for the live website
+
+- Everything in `hotfix/admin-auth-config` (already live by then): admin sign-in needs `ADMIN_EMAIL` + `ADMIN_PASSWORD_HASH` in Railway.
 
 - **New tables** (created at startup with `CREATE TABLE IF NOT EXISTS`, no migration, no change to existing rows): `content_reports`, `user_blocks`, `user_terms_acceptance`, `media_deletion_queue`, `player_submission_tombstones`, `review_accounts`, `review_passes`.
 - **`saveSubmissions` rewrite:** upserts and deletes only rows that the caller loaded and removed (was: delete all + re-insert). Covered by all suites on SQLite and Postgres.
@@ -77,7 +83,7 @@ for p in /server.js /package.json /.env.example /mobile/package.json /docs/mobil
   printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://www.atmwithnopin.com$p")"; done   # 404
 ```
 
-Then with your own account: sign in, accept the updated Terms, then post, reply and like once (delete the test post from admin afterwards), open `/admin` → Reports (photo cleanup and review access sections render). Railway logs: `ATM is open on port`, no `[saveSubmissions]` errors, no 5xx spike.
+Deployment logs must show `[admin] sign-in enabled (sha256)`. Then with your own account: sign in, accept the updated Terms, then post, reply and like once (delete the test post from admin afterwards), open `/admin` → Reports (photo cleanup and review access sections render). Railway logs: `ATM is open on port`, no `[saveSubmissions]` errors, no 5xx spike.
 
 ## Rollback
 

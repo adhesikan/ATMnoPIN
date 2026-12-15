@@ -21,8 +21,9 @@ const ADMIN_EMAIL = 'smoke-admin@example.com';
 const ADMIN_PASSWORD = 'smoke-admin-pass-123';
 process.env.SQLITE_DB_FILE = DB_FILE;
 process.env.ADMIN_EMAIL = ADMIN_EMAIL;
-process.env.ADMIN_PASSWORD = ADMIN_PASSWORD;
-process.env.ADMIN_PASSWORD_HASH = '';
+// Postgres runs set DATABASE_URL, i.e. production mode, where only the SHA-256 hash is accepted.
+process.env.ADMIN_PASSWORD_HASH = require('crypto').createHash('sha256').update(ADMIN_PASSWORD).digest('hex');
+delete process.env.ADMIN_PASSWORD;
 const testDb = require('./lib/test-db');
 testDb.configure('security'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 for (const k of ['RAILWAY_ENVIRONMENT', 'RAILWAY_PROJECT_ID', 'RAILWAY_SERVICE_ID', 'NODE_ENV', 'OPENAI_API_KEY', 'RESEND_API_KEY']) delete process.env[k];

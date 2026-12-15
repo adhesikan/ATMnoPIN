@@ -29,8 +29,10 @@ delete process.env.RAILWAY_SERVICE_ID;
 delete process.env.NODE_ENV;
 process.env.OPENAI_API_KEY = 'sk-test-SUPERSECRET';
 process.env.ADMIN_EMAIL = 'smoke-admin@example.com';
-process.env.ADMIN_PASSWORD = 'smoke-admin-pw';
-delete process.env.ADMIN_PASSWORD_HASH;
+const ADMIN_PASSWORD = 'smoke-admin-pw';
+// Postgres runs set DATABASE_URL, i.e. production mode, where only the SHA-256 hash is accepted.
+process.env.ADMIN_PASSWORD_HASH = require('crypto').createHash('sha256').update(ADMIN_PASSWORD).digest('hex');
+delete process.env.ADMIN_PASSWORD;
 
 const Database = require('better-sqlite3');
 const app = require(path.join(__dirname, '..', 'server.js'));
@@ -384,7 +386,7 @@ async function main() {
 
   // ─────────────────────────────────────────────────────────────────────────
   console.log('\nAdmin review (unchanged)');
-  r = await request('POST', '/api/admin/login', { body: { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD } });
+  r = await request('POST', '/api/admin/login', { body: { email: process.env.ADMIN_EMAIL, password: ADMIN_PASSWORD } });
   const adminCookie = (r.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
   if (r.status === 200 && adminCookie) {
     r = await request('PUT', `/api/admin/submissions/${legacySub.id}`, { cookie: adminCookie, body: { status: 'approved' } });
