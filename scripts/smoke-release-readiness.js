@@ -423,6 +423,21 @@ async function main() {
 
   db.close();
   app.server.close();
+  // ─────────────────────────────────────────────────────────────────────────
+  console.log('\nStore listing text fits the store limits (docs/mobile/STORE-LISTING.md)');
+  {
+    const md = require('fs').readFileSync(require('path').join(__dirname, '..', 'docs', 'mobile', 'STORE-LISTING.md'), 'utf8');
+    const block = (heading) => { const m = md.match(new RegExp('\\*\\*' + heading + '\\*\\*[^\\n]*\\n\\n```\\n([\\s\\S]*?)\\n```')); return m ? m[1] : null; };
+    const inline = (heading) => { const m = md.match(new RegExp('\\*\\*' + heading + '\\*\\*[^`\\n]*`([^`]+)`')); return m ? m[1] : null; };
+    const len = (t) => [...String(t)].length;
+    const limits = [['Name', inline('Name'), 30], ['Subtitle', inline('Subtitle'), 30], ['Promotional text', block('Promotional text'), 170],
+      ['Keywords', block('Keywords'), 100], ['Description', block('Description'), 4000], ['Short description', block('Short description'), 80], ['App name', inline('App name'), 30]];
+    for (const [label, text, max] of limits) check(`${label}: ${text === null ? 'missing' : len(text) + '/' + max} chars`, text !== null && len(text) <= max);
+    const kw = block('Keywords') || '';
+    check('keywords: comma-separated, no spaces after commas', !/,\s/.test(kw));
+    check('listing URLs use www only', !/https:\/\/atmwithnopin\.com/.test(md));
+  }
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 }

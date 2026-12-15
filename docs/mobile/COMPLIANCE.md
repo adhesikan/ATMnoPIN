@@ -14,6 +14,7 @@ These are draft answers for App Store Connect and Google Play Console. They are 
 | Account deletion in-app (Apple 5.1.1(v)) and web link (Play) | ✅ | My ATM → Delete my account. Web: `https://www.atmwithnopin.com/account/delete`. Deletes the linked profile **and older unclaimed profiles with the same verified email**; uploaded photos go to a durable deletion queue (local + Cloudinary, retried with backoff, never deletes media still used elsewhere; admin Reports tab → Photo cleanup) |
 | Third-party AI disclosure and consent (Apple 5.1.2(i)) | ✅ | **Every** AI feature requires an explicit checkbox naming OpenAI (AI profile, Wildlife alter ego, AI personality, AI story rewrite, Rail rewrite); the server rejects calls without `ai_consent: true` and logs consent. Admin-triggered AI generation is refused for profiles whose owner never consented. Privacy Policy `#ai` |
 | In-app reporting of AI output (Google Play AI-Generated Content policy) | ✅ | "Report" button next to every AI result → `POST /api/ai/report` → admin Reports tab ("AI-generated draft", Mark reviewed). Works signed out |
+| Support URL (both stores) | ✅ | `https://www.atmwithnopin.com/support`: contact, sign-in help, reporting/blocking, account deletion, legal links |
 | App Review sign-in | ✅ | Restricted review accounts with admin-issued passes (below) |
 | No tracking, no analytics in-app | ✅ | Server and tracker skip app requests. No ad or analytics SDKs |
 | Anonymous unmoderated chat excluded | ✅ | `/chat` unavailable in-app |

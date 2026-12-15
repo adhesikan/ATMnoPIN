@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Site --black. Shown behind the status and navigation bars (edge-to-edge insets). -->
+    <color name="atm_black">#0A0A0A</color>
+</resources>

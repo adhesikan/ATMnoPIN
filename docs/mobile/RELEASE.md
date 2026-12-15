@@ -41,6 +41,8 @@ Nothing here has been run against production. Every production step needs the ow
 - **Every existing user must accept the updated Terms** (21+, version 2026-12) once before posting, replying, liking or using the AI profile creator. Reading, reporting and blocking still work. This is visible to all current users on the first visit after deploy.
 - **AI features** now need an explicit OpenAI-consent checkbox. Admin "generate profile" is refused for profiles whose owner never consented (409).
 - Reports, blocks, the objectionable-term filter, account deletion, AI-output reports, photo-cleanup queue, review accounts, privacy/terms v1.1 (with the counsel-review banners still shown).
+- **Canonical host is `https://www.atmwithnopin.com`** (`SITE_ORIGIN` in `server.js`): share links, canonical/OG URLs and the account-deletion link text use www, because the bare domain has no working HTTPS. In the app, `app-shell.js` rewrites any remaining bare-domain link to www on tap.
+- **New public page `/support`** (contact, sign-in help, reporting/blocking, account deletion, legal links). It is the Support URL for both store listings.
 - **Optional new env vars** (set by the owner in Railway, never committed): `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` (signed deletion of Cloudinary photos on account deletion). Without them Cloudinary deletions wait in the admin queue.
 
 ## Backup (owner, before the feature deploy)

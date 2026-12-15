@@ -114,6 +114,15 @@ iframe{width:10px;height:10px;border:0}</style></head>
         if (res && /^probe-/.test(String(res.callbackId))) { seen.push(res.callbackId); return; }
         return orig.apply(this, arguments);
       };
+      // Android answers through androidBridge.onmessage (WebMessage port), not
+      // Capacitor.fromNative; watch that path too.
+      if (window.androidBridge) {
+        var origOn = window.androidBridge.onmessage;
+        window.androidBridge.onmessage = function (ev) {
+          try { var d = JSON.parse(ev.data); if (/^probe-/.test(String(d.callbackId))) { seen.push(d.callbackId); return; } } catch (_) {}
+          return origOn && origOn.apply(this, arguments);
+        };
+      }
       try { raw('probe-main'); } catch (e) { R.main_raw_error = err(e); }
       for (var k = 0; k < 20 && seen.indexOf('probe-main') < 0; k++) await sleep(100);
       var frameMsg = null;

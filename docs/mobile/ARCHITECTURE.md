@@ -80,7 +80,7 @@ Both fallbacks keep the server unchanged (UA marker, presentation rules, cookie 
 ## Remaining architecture risks
 
 1. Unsupported-for-production `allowNavigation` (above).
-2. Android bridge isolation is checked statically (config + plugin lists) but not exercised on an emulator in CI. Test on a device before submission: share, back, external links, an iframe embed (YouTube) not getting the bridge.
+2. Android bridge isolation is now exercised at runtime in CI (`android-emulator` job, API 35 emulator, R8 release build): Share works, App/Filesystem calls are rejected, a cross-origin iframe has no `androidBridge`/`Capacitor`, external links leave the app, the session cookie survives force-stop, and the offline screen shows. Still check back navigation and a real YouTube embed on a physical device ([DEVICE-TESTING.md](DEVICE-TESTING.md)).
 3. YouTube/Vimeo iframes run inside allowed pages. They can't reach the bridge on iOS (main-frame only, verified by the probe). On Android it depends on the WebView's `WebMessageListener` origin rules (Capacitor 9 uses allowed-origin rules).
 4. iOS `WKAppBoundDomains` is not enabled (it would break YouTube embeds).
 

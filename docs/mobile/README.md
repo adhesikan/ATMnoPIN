@@ -37,13 +37,15 @@ npx cap open android    # needs Android Studio
 
 ## CI: `.github/workflows/mobile-native-build.yml`
 
-- **Android:** production config → `verify-config production` → debug APK (debug keystore). The APK isn't launched in CI.
+- **Android (build):** production config → `verify-config production` → debug APK, plus an R8 release APK + AAB signed with a throwaway key generated on the runner (artifact `atmwithnopin-android-release-ci-signed`: installable for testing, never for the Play Store).
+- **Android (emulator):** `ci-android` config (start URL `https://10.0.2.2:3443/__ci/bridge`) → R8 release APK → API 35 emulator. `mobile/scripts/ci-android-emulator-test.sh` runs the bridge probe (Share works, App/Filesystem rejected, cross-origin iframe gets no bridge), external navigation, cookie persistence across force-stop, and the offline screen. Screenshots are uploaded as `atmwithnopin-android-emulator-smoke`.
 - **iOS:**
   - ci config → unsigned Simulator `.app`.
   - Launch test against `ci-synthetic-server.cjs` (temp SQLite, no keys, fetch stubbed). The app starts at the CI-only bridge probe (plugin surface, cross-origin iframe, safe areas), then opens the site. It asserts the `ATMwithNoPINApp/` UA, `app-shell.js` loaded and no visitor tracker.
   - External-navigation test: a non-allowed host must not load inside the app.
   - Offline test: stops the server, relaunches and checks the bundled offline screen. Screenshots are uploaded.
 - **Triggers:** `workflow_dispatch` only (usable once the workflow is on `main`). Proof runs used a temporary push trigger that has since been removed: Phase 1 [49410205537](https://github.com/adhesikan/ATMnoPIN/actions/runs/49410205537); release readiness [49434599718](https://github.com/adhesikan/ATMnoPIN/actions/runs/49434599718) (bridge probe, external navigation, offline) and web tests [49434599825](https://github.com/adhesikan/ATMnoPIN/actions/runs/49434599825) (SQLite + Postgres).
+- **Store builds:** `.github/workflows/mobile-release.yml` (manual, `main` only) builds a signed AAB and uploads the iOS build to App Store Connect once the signing secrets exist. It never submits for review. See [STORE-RELEASE.md](STORE-RELEASE.md).
 - **CI TLS:** Capacitor iOS only trusts `allowNavigation` hosts over https, so the synthetic site runs on `https://localhost:3443` with a throwaway CA generated on the runner and trusted only inside the CI simulator.
 - **Cost:** the repo is public, so standard GitHub-hosted runners are free.
 

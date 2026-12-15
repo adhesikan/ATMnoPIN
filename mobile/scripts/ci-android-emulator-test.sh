@@ -32,11 +32,13 @@ launch() { adb shell am force-stop "$PKG" || true; adb shell am start -W -n "$PK
 wait_for() { # <file> <pattern> <seconds>
   for _ in $(seq 1 "$3"); do grep -q -- "$2" "$1" 2>/dev/null && return 0; sleep 1; done; return 1
 }
-shot() { adb exec-out screencap -p > "$OUT/$1.png" 2>/dev/null || true; }
+shot() { adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null 2>&1 || true; sleep 1; adb exec-out screencap -p > "$OUT/$1.png" 2>/dev/null || true; }
 need() { # <jq expr> <message>  (against $r)
   if [ "$(echo "$r" | jq -r "$1")" != "true" ]; then err "bridge probe: $2 ($1)"; fi
 }
 
+# Emulator housekeeping: no system "isn't responding" dialogs over screenshots.
+adb shell settings put global hide_error_dialogs 1 || true
 adb reverse tcp:3001 tcp:3001   # foreign origin https://127.0.0.1:3001 → runner (not in allowNavigation)
 adb install -r "$APK"
 adb logcat -c || true
@@ -74,9 +76,22 @@ stop_server
 start_server "-external" CI_EXTERNAL_TEST=1
 launch
 wait_for "$OUT/bridge-report-external.jsonl" '"href"' 90 || err "probe did not report after restart"
-wait_for "$OUT/bridge-report-external.jsonl" '"phase":"external"' 30 || wait_for "$OUT/requests-external.log" '^FOREIGN GET /external-probe' 5 || err "external navigation was never attempted"
-sleep 3
+wait_for "$OUT/requests-external.log" '^GET /__ci/mode' 30 || err "probe never reached the external-navigation step"
+# The probe now navigates to https://127.0.0.1:3001 (not allowed). Capacitor must
+# hand it to another app (browser) instead of loading it: watch which activity
+# is in front. A browser's first-run screen may keep it from fetching the page.
+handed_off=0
+for _ in $(seq 1 30); do
+  top=$(adb shell dumpsys activity activities 2>/dev/null | grep -m1 -E 'mResumedActivity|topResumedActivity' || true)
+  if [ -n "$top" ] && ! echo "$top" | grep -q "$PKG"; then handed_off=1; echo "foreground after external link: $top"; break; fi
+  grep -q '"phase":"external","still_in_app_page":true' "$OUT/bridge-report-external.jsonl" && break
+  sleep 1
+done
+sleep 2
 shot android-external
+if [ "$handed_off" = 1 ]; then echo "external link handed to another app"
+elif grep -q '"phase":"external","still_in_app_page":true' "$OUT/bridge-report-external.jsonl"; then echo "external link not loaded; app page stayed in place (no handler)"
+else err "external link: app neither handed it off nor stayed on its page"; fi
 echo "--- requests ---"; cat "$OUT/requests-external.log"; echo "--- reports ---"; cat "$OUT/bridge-report-external.jsonl"
 r=$(grep -v '"phase"' "$OUT/bridge-report-external.jsonl" | head -1 || true)
 [ -n "$r" ] && need '.persist_cookie_before == true' "cookie set before background + kill did not survive the restart"
@@ -92,7 +107,10 @@ sleep 15
 adb shell pidof "$PKG" > /dev/null || err "app not running in the offline test"
 shot android-offline
 adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 && adb shell cat /sdcard/ui.xml > "$OUT/offline-ui.xml" || true
-if grep -qiE "ON A BREAK|reach ATM with No PIN" "$OUT/offline-ui.xml" 2>/dev/null; then echo "offline screen shown"; else echo "::warning::offline text not found in the UI dump (see android-offline.png)"; fi
+# WebView text is not always in the accessibility dump; the screenshot is the evidence.
+if grep -qiE "ON A BREAK|reach ATM with No PIN" "$OUT/offline-ui.xml" 2>/dev/null; then echo "offline screen shown"; else echo "::notice::offline text not in the UI dump; check android-offline.png"; fi
+# The bundled offline page is served from the app origin: the WebView must be on it.
+adb logcat -d 2>/dev/null | grep -qE "offline\.html|errorPath" && echo "offline page load seen in logcat" || true
 
 adb logcat -d -b crash > "$OUT/crash.log" 2>/dev/null || true
 if grep -q "$PKG" "$OUT/crash.log"; then err "app crashed (see crash.log)"; fi

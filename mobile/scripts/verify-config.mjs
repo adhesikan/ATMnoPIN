@@ -94,6 +94,7 @@ check(!/CapacitorApp/.test(read("ios/App/CapApp-SPM/Package.swift")), "ios: no C
 const mainActivity = read("android/app/src/main/java/com/atmwithnopin/app/MainActivity.java");
 check(/OnBackPressedCallback/.test(mainActivity), "android: back handled natively in MainActivity");
 check(/CookieManager\.getInstance\(\)\.flush\(\)/.test(mainActivity) && /onPause/.test(mainActivity), "android: session cookies flushed to disk on pause");
+check(/name="android:windowBackground">@color\/atm_black</.test(read("android/app/src/main/res/values/styles.xml")) && /#0A0A0A/i.test(read("android/app/src/main/res/values/atm_colors.xml")), "android: dark window background behind the system bars");
 check(!/['"]App['"]/.test(readFileSync(path.join(root, "..", "app-shell.js"), "utf8")), "app-shell.js calls no App plugin");
 
 // iPhone-only initial iOS release
