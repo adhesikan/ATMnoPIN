@@ -31,7 +31,7 @@
 - Smoke test: `node scripts/smoke-wildlife.js`.
 
 ## Environment variables
-See `.env.example` for the required variables.
+See `.env.example` for the variables. The server never reads that file: set real values in Railway's Variables tab, or for local development copy it to `.env` (git-ignored). Admin sign-in needs `ADMIN_EMAIL` + `ADMIN_PASSWORD_HASH` (plaintext `ADMIN_PASSWORD` works locally only) and is disabled otherwise.
 Optional: `SQLITE_DB_FILE` overrides the local SQLite path (used by the smoke test).
 
 ## Deployment notes

@@ -72,16 +72,16 @@ favicon-32.png         — 32px favicon
 data/blog-posts.json   — legacy blog store (now empty; real data in DB)
 data/blog-posts.sqlite — local SQLite DB
 uploads/               — locally uploaded images (not committed)
-.env.example           — env var reference (committed; contains dev credentials)
+.env.example           — env var reference only (committed, public; NEVER loaded by the server)
 ```
 
 ## Environment Variables
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `ADMIN_EMAIL` | Yes | Login email for `/admin` |
-| `ADMIN_PASSWORD_HASH` | Prod | SHA-256 hash of admin password |
-| `ADMIN_PASSWORD` | Dev only | Plaintext password (overridden by hash if both set) |
+| `ADMIN_EMAIL` | Yes | Login email for `/admin` (case-insensitive) |
+| `ADMIN_PASSWORD_HASH` | Prod | Hex SHA-256 of the admin password (required in production) |
+| `ADMIN_PASSWORD` | Dev only | Plaintext password; ignored in production, overridden by the hash if both set |
 | `DATABASE_URL` | Prod | Railway PostgreSQL connection string; absence triggers SQLite mode |
 | `CLOUDINARY_CLOUD_NAME` | Optional | Cloudinary account name for image CDN |
 | `CLOUDINARY_UPLOAD_PRESET` | Optional | Cloudinary unsigned upload preset |
@@ -117,9 +117,10 @@ Custom, minimal — supports: `# h1`, `## h2`, `### h3`, `- / *` unordered lists
 
 ### Admin auth
 
-- Session tokens stored in an in-memory `Map` with 8-hour TTL.
+- Config comes only from the real environment (`resolveAdminAuthConfig()`); a local `.env` is read in development only and `.env.example` is never read. Missing/invalid/placeholder config, a hash of a published password, or plaintext-only in production → admin sign-in disabled (503) and no admin session accepted (fail closed). Startup logs `[admin] sign-in enabled|DISABLED: <reason>` (never values).
+- Session tokens (32 random bytes) stored in an in-memory `Map` with 8-hour TTL.
 - Sessions are lost on server restart (expected — Railway restarts are infrequent).
-- `POST /api/admin/login` sets an `HttpOnly; SameSite=Lax` cookie.
+- `POST /api/admin/login` sets an `HttpOnly; SameSite=Strict` cookie (`Secure` in production); failed attempts are rate-limited per IP and globally.
 - All `/api/admin/*` routes (except login/logout) require a valid session cookie.
 
 ### Image upload flow
@@ -253,7 +254,7 @@ Firebase is client-side only. The config is hardcoded in `visitor-tracker.js` an
 3. **Keep everything in `server.js`.** Routing, rendering, API handlers, and helpers all live in a single file by design. Do not split into modules unless asked.
 4. **Server-rendered HTML only for blog routes.** The blog list, blog post, and admin pages are rendered as template strings in `server.js`. Do not add client-side routing.
 5. **Sanitize all user input before rendering.** Use the existing `escapeHtml` / `sanitizeHtml` helpers. Never inject raw user content into HTML strings.
-6. **Never commit real secrets.** `.env.example` is committed with dev credentials for convenience — never add `ADMIN_PASSWORD_HASH`, `DATABASE_URL`, or Cloudinary credentials to committed files.
+6. **Never commit real secrets.** `.env.example` is public documentation with empty values and is never loaded — never put credentials (admin, `DATABASE_URL`, API keys) in any committed file. Local secrets go in `.env` (git-ignored).
 7. **Preserve the CSS variable system.** Any new UI must use the existing `--black`, `--green`, `--gold`, `--offwhite`, `--gray` variables — no hardcoded hex values in new code.
 8. **Mobile-first breakpoints.** The existing breakpoint is `@media (max-width: 980px)`. Match this in any new layout work.
 9. **Silent-fail visitor tracking.** The `visitor-tracker.js` IIFE is wrapped in try/catch intentionally — never let analytics errors surface to the user.
