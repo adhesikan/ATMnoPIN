@@ -43,7 +43,8 @@ npx cap open android    # needs Android Studio
   - Launch test against `ci-synthetic-server.cjs` (temp SQLite, no keys, fetch stubbed). The app starts at the CI-only bridge probe (plugin surface, cross-origin iframe, safe areas), then opens the site. It asserts the `ATMwithNoPINApp/` UA, `app-shell.js` loaded and no visitor tracker.
   - External-navigation test: a non-allowed host must not load inside the app.
   - Offline test: stops the server, relaunches and checks the bundled offline screen. Screenshots are uploaded.
-- **Triggers:** `workflow_dispatch` only (usable once the workflow is on `main`). Phase 1 proof runs [49410205537](https://github.com/adhesikan/ATMnoPIN/actions/runs/49410205537) passed (after a fix found in 49409773449) using a temporary push trigger that has since been removed.
+- **Triggers:** `workflow_dispatch` only (usable once the workflow is on `main`). Proof runs used a temporary push trigger that has since been removed: Phase 1 [49410205537](https://github.com/adhesikan/ATMnoPIN/actions/runs/49410205537); release readiness [49434599718](https://github.com/adhesikan/ATMnoPIN/actions/runs/49434599718) (bridge probe, external navigation, offline) and web tests [49434599825](https://github.com/adhesikan/ATMnoPIN/actions/runs/49434599825) (SQLite + Postgres).
+- **CI TLS:** Capacitor iOS only trusts `allowNavigation` hosts over https, so the synthetic site runs on `https://localhost:3443` with a throwaway CA generated on the runner and trusted only inside the CI simulator.
 - **Cost:** the repo is public, so standard GitHub-hosted runners are free.
 
 ## Tests

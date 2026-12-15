@@ -13,8 +13,6 @@
 name: Mobile native build
 
 on:
-  push: # TEMPORARY: release-readiness proof run; removed in the next commit
-    branches: [feature/mobile-phase1]
   workflow_dispatch:
     inputs:
       ios_launch_smoke:
