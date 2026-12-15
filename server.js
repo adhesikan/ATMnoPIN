@@ -2028,7 +2028,9 @@ async function notifyModeratorsOfReport({ targetType, targetId, category }) {
   while (moderatorEmailSentAt.length && moderatorEmailSentAt[0] < hourAgo) moderatorEmailSentAt.shift();
   if (moderatorEmailSentAt.length >= MODERATOR_EMAIL_HOURLY_MAX) { await mark('throttled', 0, 'hourly email limit reached'); return { sent: false, reason: 'throttled' }; }
   moderatorEmailSentAt.push(Date.now());
-  const { subject, text, html } = buildModeratorEmail({ targetType, category, submittedAt, summary: await getModerationSummary() });
+  let summary;
+  try { summary = await getModerationSummary(); } catch { summary = { open_reports: '?', open_items: '?', rail_reports_7d: '?' }; } // the count is optional; the alert is not
+  const { subject, text, html } = buildModeratorEmail({ targetType, category, submittedAt, summary });
   const retryMs = Number(process.env.MODERATOR_EMAIL_RETRY_MS || 60000);
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
