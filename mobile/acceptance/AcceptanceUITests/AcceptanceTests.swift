@@ -105,6 +105,9 @@ final class AcceptanceTests: XCTestCase {
 
   /// Real tap on a page element.
   func tap(_ sel: String, text: String? = nil) throws {
+    // With the keyboard up, the element can sit behind it (the layout viewport
+    // doesn't shrink on iOS), so the computed point would land on a key.
+    if app.keyboards.firstMatch.exists { hideKeyboard() }
     _ = try point(sel, text: text) // scroll into view first
     usleep(350_000)
     tapAt(try point(sel, text: text))
@@ -174,6 +177,9 @@ final class AcceptanceTests: XCTestCase {
   func scenario(_ id: String, _ name: String, _ body: () throws -> String) {
     let started = Date()
     var status = "pass", detail = ""
+    // Leftovers from an earlier failure (native alert, open dialog, keyboard).
+    if app.alerts.firstMatch.exists { let b = app.alerts.firstMatch.buttons; b.element(boundBy: max(0, b.count - 1)).tap(); usleep(500_000) }
+    _ = try? js("var d = document.querySelector('dialog[open]'); if (d) d.close(); document.querySelectorAll('details[open]').forEach(function (x) { x.open = false; }); return true;", timeout: 5)
     do { detail = try body() }
     catch let e as Untested { status = "untested"; detail = e.reason }
     catch let e as Fail { status = "fail"; detail = e.reason }
