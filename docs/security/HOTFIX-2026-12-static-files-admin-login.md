@@ -2,6 +2,8 @@
 
 Branch: `hotfix/static-allowlist-admin-ratelimit` (based on `main` @ 9294f44). It must be approved before it is merged or deployed.
 
+> **Correction (2026-12-15).** This hotfix missed that `server.js` also *loaded* `.env.example` as configuration. Production had no admin variables in Railway, so its admin login used the committed values: first the original ones, then, after this hotfix deployed, the placeholders below. The owner set `ADMIN_EMAIL` / `ADMIN_PASSWORD_HASH` in Railway at 03:38 UTC the same day. The follow-up hotfix `hotfix/admin-auth-config` stops loading `.env.example` and fails closed: see `HOTFIX-2026-12-admin-auth-config.md`.
+
 ## What it fixes
 
 | Issue | Before | After |
@@ -18,7 +20,7 @@ Files inside the app directory were readable:
 - `data/blog-posts.json` (`[]`) and the committed empty SQLite file (production uses Postgres);
 - `uploads/`, which is public by design.
 
-Git history (139 commits) contains no API keys, database URLs, private keys or password hashes. The one exception is the **dev admin email and password in `.env.example`**, which stay in history (history isn't rewritten). They matter only if production uses them. See "Rotate the admin password" below.
+Git history (139 commits) contains no API keys, database URLs, private keys or password hashes. The one exception is the **dev admin email and password in `.env.example`**, which stay in history (history isn't rewritten). Production did use them (see the correction above). See "Rotate the admin password" below.
 
 **Known trade-off.** The global cap means an attacker spraying wrong passwords can lock admin login for up to an hour. Restarting or redeploying the service clears the limits.
 
@@ -71,9 +73,9 @@ Or open a PR from the branch and merge it in GitHub. **Record the current Railwa
 **Post-deploy smoke checks (read-only GETs plus your own admin login):**
 ```sh
 for p in / /shop.html /chat.html /logo.png /favicon.ico /account-nav.js /visitor-tracker.js /blog /stories/poker-wildlife /community /community-wall; do
-  printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://atmwithnopin.com$p")"; done   # expect 200
+  printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://www.atmwithnopin.com$p")"; done   # expect 200
 for p in /server.js /package.json /.env.example /CLAUDE.md /data/blog-posts.json /node_modules/pg/package.json; do
-  printf '%-34s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://atmwithnopin.com$p")"; done # expect 404
+  printf '%-34s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://www.atmwithnopin.com$p")"; done # expect 404
 ```
 Then sign in at `/admin` once (expect success), and open a blog post and a player page with images.
 
