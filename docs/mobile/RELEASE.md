@@ -38,8 +38,9 @@ Nothing here has been run against production. Every production step needs the ow
 - Everything in `hotfix/admin-auth-config` (already live by then): admin sign-in needs `ADMIN_EMAIL` + `ADMIN_PASSWORD_HASH` in Railway.
 
 - **New tables** (created at startup with `CREATE TABLE IF NOT EXISTS`, no migration, no change to existing rows): `content_reports`, `user_blocks`, `user_terms_acceptance`, `media_deletion_queue`, `player_submission_tombstones`, `review_accounts`, `review_passes`.
-- **`saveSubmissions` rewrite:** upserts and deletes only rows that the caller loaded and removed (was: delete all + re-insert). Covered by all suites on SQLite and Postgres.
-- **Every existing user must accept the updated Terms** (21+, version 2026-12) once before posting, replying, liking or using the AI profile creator. Reading, reporting and blocking still work. This is visible to all current users on the first visit after deploy.
+- **`saveSubmissions` rewrite** (was: delete every profile and re-insert the caller's copy). Now: unchanged rows are not written; a changed row is three-way merged, so only the fields that request changed are applied to the row as it is now; rows deleted meanwhile are not resurrected; only rows the caller loaded and dropped are deleted; there is no delete-all path. Admin profile deletion deletes one row. Concurrency tests (different rows, same row/different fields, parallel saves + inserts, empty list, admin delete during an insert) pass on SQLite and Postgres. Two edits to the *same field* of the same profile at the same moment: the later one wins.
+- **Updated Terms are NOT enforced on existing users** (pending legal review). Existing accounts keep posting, replying, liking and using the AI profile creator as before, with no prompt. **New** accounts tick the 21+/Terms/Guidelines box at @username setup, as built. After legal approval, the owner sets `ATM_ENFORCE_TERMS_REACCEPTANCE=1` in Railway. From then on, existing users accept once at `/account/terms` before posting, replying, liking or using AI profile creation (reading, reporting and blocking stay open). Enable it before the first store submission, because the stores expect every user who can post to have agreed to the terms.
+- **Schema compatibility (verified on local Postgres):** the new tables are created with `IF NOT EXISTS` (a second start changes nothing), and production code 66737fd starts, serves every page and writes users, posts, replies, likes and profiles with the new tables present (rollback).
 - **AI features** now need an explicit OpenAI-consent checkbox. Admin "generate profile" is refused for profiles whose owner never consented (409).
 - Reports, blocks, the objectionable-term filter, account deletion, AI-output reports, photo-cleanup queue, review accounts, privacy/terms v1.1 (with the counsel-review banners still shown).
 - **Canonical host is `https://www.atmwithnopin.com`** (`SITE_ORIGIN` in `server.js`): share links, canonical/OG URLs and the account-deletion link text use www, because the bare domain has no working HTTPS. In the app, `app-shell.js` rewrites any remaining bare-domain link to www on tap.
@@ -86,7 +87,7 @@ for p in /server.js /package.json /.env.example /mobile/package.json /docs/mobil
   printf '%-28s %s\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' "https://www.atmwithnopin.com$p")"; done   # 404
 ```
 
-Deployment logs must show `[admin] sign-in enabled (sha256)`. Then with your own account: sign in, accept the updated Terms, then post, reply and like once (delete the test post from admin afterwards), open `/admin` → Reports (photo cleanup and review access sections render). Railway logs: `ATM is open on port`, no `[saveSubmissions]` errors, no 5xx spike.
+Deployment logs must show `[admin] sign-in enabled (sha256)`. Then with your own account: sign in (no Terms prompt expected), then post, reply and like once (delete the test post from admin afterwards), open `/admin` → Reports (photo cleanup and review access sections render). Railway logs: `ATM is open on port`, no `[saveSubmissions]` errors, no 5xx spike.
 
 ## Rollback
 

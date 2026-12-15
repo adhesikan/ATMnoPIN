@@ -14,6 +14,20 @@ The Community Guidelines and both app stores expect objectionable content to be 
 4. **The Rail:** approve or reject pending posts (Rail tab). Nothing is public until approved.
 5. **Photo cleanup** (Reports tab, bottom): should normally be empty. If items say "Cloudinary auto-delete not configured", delete each image in the Cloudinary console, then press **Mark removed**. "In use (kept)" items are shared with other content and are deliberately kept.
 
+## Manual Cloudinary photo deletion (until automatic deletion is configured)
+
+Production has no `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET`, so photos from deleted accounts are **not** removed from Cloudinary automatically. They wait in the queue as `pending` with the note "Set CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET…", and the server retries every 6 hours. Do this daily (step 5 above), or at least within 30 days of the deletion request (the Privacy Policy's deletion window):
+
+1. `/admin` → **Reports** tab → **Photo cleanup (deleted accounts)**. Press **Run cleanup now** first: it re-checks every pending item and moves anything still used by other content to **In use (kept)**.
+2. Work only on items with status **pending** whose note mentions `CLOUDINARY_API_KEY`. Each has passed the "still used elsewhere" check. Never delete **in_use** items: another profile or post still shows that image.
+3. For each item, take the **public ID** from its URL. It is the part after `/image/upload/`, without any transformation segments (such as `c_fill,w_400`), the version segment (`v1712345678/`) and the file extension. Example: `https://res.cloudinary.com/<cloud>/image/upload/v1712345678/atm/featured/abc123.jpg` → `atm/featured/abc123`.
+4. Cloudinary console → **Media Library** → search for the public ID → open the asset → check that the preview matches the queued URL → **Delete**. Then use **Invalidate CDN cache** if offered, or wait for the cached copy to expire.
+5. Back in `/admin`, press **Mark removed** on that item and confirm. It is recorded as `done` with the note "removed manually by admin".
+6. If an image isn't found in Cloudinary (already deleted), press **Mark removed** too.
+7. Local `/uploads/...` items are deleted automatically. If one fails, it is gone anyway on the next Railway redeploy (ephemeral disk). Press **Mark removed**.
+
+To switch to automatic deletion later, the owner adds `CLOUDINARY_API_KEY` and `CLOUDINARY_API_SECRET` in Railway (Cloudinary → Settings → API Keys). The next queue run (≤ 10 min) deletes the pending items itself. No code change is needed.
+
 ## Every week
 
 - Check `hello@atmwithnopin.com` for reports sent by email, DMCA notices and deletion requests (deletions: ask the person to use My ATM → Delete my account; if they can't sign in, delete the account from ATM Accounts after confirming the email address).

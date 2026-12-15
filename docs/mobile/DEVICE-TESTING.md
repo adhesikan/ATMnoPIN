@@ -1,6 +1,6 @@
 # Device testing: ATM with No PIN apps
 
-**Before the mobile server changes are deployed**, the apps open the live site without them (no in-app exclusions, no Terms re-acceptance, no reports/blocks, no account deletion). Test after the feature branch is deployed, or expect those items to fail.
+**Before the mobile server changes are deployed**, the apps open the live site without them (no in-app exclusions, no reports/blocks, no account deletion). Test after the feature branch is deployed, or expect those items to fail.
 
 The apps open the **live production site**. Use only your own real account, and delete anything you post while testing (admin → Fish Tank / Rail, or from your own account).
 

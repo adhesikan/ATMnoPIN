@@ -5515,16 +5515,70 @@ function playerProfileSlug(name, nickname) {
   return `${base}-${suffix}`;
 }
 
-// Each loaded submission carries (under a Symbol, so it is never serialised,
-// but survives { ...spread } copies) the set of ids that existed when it was
-// loaded. saveSubmissions() then removes only rows the caller saw and dropped,
-// so a profile inserted meanwhile (insertPlayerSubmissionRow) is never lost,
-// and tombstoned (account-deleted) ids are never written back.
+// Each loaded submission carries, under Symbols (never serialised, but copied
+// by { ...spread }), the set of ids that existed when it was loaded and the
+// row exactly as loaded. saveSubmissions() uses them so concurrent saves
+// cannot lose data:
+//   - unchanged rows are not written at all;
+//   - a changed row is three-way merged: only the fields this caller changed
+//     (loaded copy -> its copy) are applied onto the row as it is NOW in the
+//     database, so edits to other rows or other fields made meanwhile survive;
+//   - a row deleted meanwhile (account or admin deletion) is never resurrected;
+//   - only rows the caller loaded and then dropped are deleted. There is NO
+//     delete-all fallback: a list without load tags (e.g. an empty list, or new
+//     rows only) is upsert-only. Deleting a single profile uses
+//     deleteSubmissionById().
+// Tombstoned (account-deleted) ids are never written back.
 const SUBMISSION_SNAPSHOT = Symbol('submissionSnapshot');
+const SUBMISSION_ORIGINAL = Symbol('submissionOriginal');
 function tagSubmissionSnapshot(list) {
   const ids = new Set(list.map((s) => s && s.id).filter(Boolean));
-  for (const s of list) if (s && typeof s === 'object') s[SUBMISSION_SNAPSHOT] = ids;
+  for (const s of list) {
+    if (s && typeof s === 'object') { s[SUBMISSION_ORIGINAL] = JSON.stringify(s); s[SUBMISSION_SNAPSHOT] = ids; }
+  }
   return list;
+}
+
+// Applies the caller's own changes (original -> edited) onto `current`.
+function mergeSubmissionChanges(original, edited, current) {
+  const merged = { ...current };
+  for (const key of new Set([...Object.keys(original), ...Object.keys(edited)])) {
+    if (JSON.stringify(original[key]) === JSON.stringify(edited[key])) continue;
+    if (edited[key] === undefined) delete merged[key];
+    else merged[key] = edited[key];
+  }
+  return merged;
+}
+
+// Ids of loaded rows this caller actually changed.
+function changedSubmissionIds(submissions) {
+  return submissions
+    .filter((s) => s[SUBMISSION_ORIGINAL] !== undefined && JSON.stringify(s) !== s[SUBMISSION_ORIGINAL])
+    .map((s) => s.id);
+}
+
+// What saveSubmissions() must do. Synchronous on purpose (runs inside a SQLite
+// transaction). readCurrent(id) returns the row's data as it is now in the
+// database, or null if it is gone.
+function planSubmissionWrites(submissions, readCurrent) {
+  const known = new Set();
+  for (const s of submissions) {
+    const snap = s && s[SUBMISSION_SNAPSHOT];
+    if (snap) for (const id of snap) known.add(id);
+  }
+  const provided = new Set(submissions.map((s) => s.id));
+  const removed = [...known].filter((id) => !provided.has(id));
+  const writes = [];
+  for (const s of submissions) {
+    const json = JSON.stringify(s);
+    const original = s[SUBMISSION_ORIGINAL];
+    if (original === undefined) { writes.push({ id: s.id, data: s }); continue; } // new row
+    if (json === original) continue; // unchanged: never rewrite a stale copy
+    const current = readCurrent(s.id);
+    if (!current) continue; // deleted meanwhile: do not resurrect
+    writes.push({ id: s.id, data: mergeSubmissionChanges(JSON.parse(original), s, current) });
+  }
+  return { removed, writes };
 }
 
 // Serialises writes to player_submissions inside this (single) Node process:
@@ -5554,31 +5608,30 @@ async function saveSubmissions(submissions) {
 }
 
 async function saveSubmissionsUnlocked(submissions) {
-  const known = new Set();
-  let tagged = false;
-  for (const s of submissions) {
-    const snap = s && s[SUBMISSION_SNAPSHOT];
-    if (snap) { tagged = true; for (const id of snap) known.add(id); }
-  }
-  const provided = new Set(submissions.map((s) => s.id));
-  const removed = tagged ? [...known].filter((id) => !provided.has(id)) : null; // null = legacy full replace
   if (pgPool) {
-    console.log('[saveSubmissions] pg: saving', submissions.length, 'records...');
     const client = await pgPool.connect();
     try {
       await client.query('BEGIN');
       const tomb = new Set((await client.query('SELECT id FROM player_submission_tombstones')).rows.map((r) => r.id));
-      if (removed === null) await client.query('DELETE FROM player_submissions');
-      else if (removed.length) await client.query('DELETE FROM player_submissions WHERE id = ANY($1::text[])', [removed]);
-      for (const s of submissions) {
-        if (tomb.has(s.id)) continue;
+      const current = new Map();
+      const changed = changedSubmissionIds(submissions);
+      if (changed.length) {
+        const { rows } = await client.query('SELECT id, data FROM player_submissions WHERE id = ANY($1::text[]) FOR UPDATE', [changed]);
+        for (const row of rows) current.set(row.id, typeof row.data === 'string' ? JSON.parse(row.data) : row.data);
+      }
+      const { removed, writes } = planSubmissionWrites(submissions, (id) => current.get(id) || null);
+      if (removed.length) await client.query('DELETE FROM player_submissions WHERE id = ANY($1::text[])', [removed]);
+      let written = 0;
+      for (const w of writes) {
+        if (tomb.has(w.id)) continue;
         await client.query(
           'INSERT INTO player_submissions (id, data) VALUES ($1, $2::jsonb) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data',
-          [s.id, JSON.stringify(s)]
+          [w.id, JSON.stringify(w.data)]
         );
+        written++;
       }
       await client.query('COMMIT');
-      console.log('[saveSubmissions] pg: committed', submissions.length, 'records');
+      console.log('[saveSubmissions] pg: committed', written, 'changed of', submissions.length, removed.length ? `(${removed.length} removed)` : '');
     } catch (error) {
       console.error('[saveSubmissions] pg error:', error.message);
       await client.query('ROLLBACK').catch(() => {});
@@ -5591,15 +5644,16 @@ async function saveSubmissionsUnlocked(submissions) {
   if (sqliteDb) {
     const stmt = sqliteDb.prepare('INSERT INTO player_submissions (id, data) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data');
     const del = sqliteDb.prepare('DELETE FROM player_submissions WHERE id = ?');
+    const get = sqliteDb.prepare('SELECT data FROM player_submissions WHERE id = ?');
     sqliteDb.exec('BEGIN IMMEDIATE');
     try {
       const tomb = new Set(sqliteDb.prepare('SELECT id FROM player_submission_tombstones').all().map((r) => r.id));
-      if (removed === null) sqliteDb.exec('DELETE FROM player_submissions');
-      else for (const id of removed) del.run(id);
-      for (const s of submissions) {
-        if (tomb.has(s.id)) continue;
-        stmt.run(s.id, JSON.stringify(s));
-      }
+      const { removed, writes } = planSubmissionWrites(submissions, (id) => {
+        const row = get.get(id);
+        return row ? JSON.parse(row.data) : null;
+      });
+      for (const id of removed) del.run(id);
+      for (const w of writes) { if (!tomb.has(w.id)) stmt.run(w.id, JSON.stringify(w.data)); }
       sqliteDb.exec('COMMIT');
     } catch (error) {
       try { sqliteDb.exec('ROLLBACK'); } catch {}
@@ -5607,6 +5661,15 @@ async function saveSubmissionsUnlocked(submissions) {
     }
     return;
   }
+}
+
+// Deletes one profile row (admin delete). Never touches other rows.
+async function deleteSubmissionById(id) {
+  return withSubmissionsWriteLock(() => identityRun(
+    'DELETE FROM player_submissions WHERE id = $1',
+    'DELETE FROM player_submissions WHERE id = ?',
+    [String(id)]
+  ));
 }
 
 // ─── VISITOR LOG ───────────────────────────────────────────────────────────────
@@ -8288,7 +8351,7 @@ function renderPrivacyPage() {
   <h2>App Store Review Accounts</h2>
   <p>We may give app store reviewers (Apple, Google) a temporary, revocable sign-in pass for a dedicated test account. Anything a review account posts is visible only to that account and is never shown to other users.</p>
   <h2>Deleting Your Account and Data</h2>
-  <p>Delete your account any time from My ATM &rarr; Delete my account, or at <a href="/account/delete">www.atmwithnopin.com/account/delete</a>. This permanently deletes your account, your Poker Profile and any older Poker Profiles submitted with your verified email address, the photos uploaded to those profiles, your Fish Tank posts, replies and likes, blocks, the reports you filed and your sessions. Photos are removed from our image storage automatically, usually within an hour, and in any case within 30 days. We keep consent records (above) and anonymous Rail posts (not linked to accounts). You can also email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> to request deletion of a Rail post or any other data.</p>
+  <p>Delete your account any time from My ATM &rarr; Delete my account, or at <a href="/account/delete">www.atmwithnopin.com/account/delete</a>. This permanently deletes your account, your Poker Profile and any older Poker Profiles submitted with your verified email address, the photos uploaded to those profiles, your Fish Tank posts, replies and likes, blocks, the reports you filed and your sessions. Photos are removed from our image storage within 30 days. We keep consent records (above) and anonymous Rail posts (not linked to accounts). You can also email <a href="mailto:hello@atmwithnopin.com">hello@atmwithnopin.com</a> to request deletion of a Rail post or any other data.</p>
   <h2>Age</h2>
   <p>ATMNOPIN™ is for adults 21 and older and is not directed to children. We do not knowingly collect data from anyone under 21.</p>
   <h2>Contact</h2>
@@ -11459,6 +11522,21 @@ function userHasCurrentTerms(user) {
   return !!user && user.terms_version === ACCOUNT_TERMS_VERSION;
 }
 
+// Re-acceptance by EXISTING accounts is off until the updated Terms/Privacy have
+// passed legal review. The owner enables it later by setting
+// ATM_ENFORCE_TERMS_REACCEPTANCE=1 in Railway (read per request, no redeploy of
+// code needed beyond the variable change). While off, accounts without a current
+// acceptance keep posting/replying/liking/using AI profile creation as before,
+// and no "accept the updated Terms" prompt is shown. Voluntary acceptance at
+// /account/terms still works and is recorded either way.
+function termsReacceptanceEnforced() {
+  return process.env.ATM_ENFORCE_TERMS_REACCEPTANCE === '1';
+}
+
+function userTermsSatisfied(user) {
+  return !!user && (!termsReacceptanceEnforced() || userHasCurrentTerms(user));
+}
+
 function termsUrlFor(next) {
   return `/account/terms?next=${encodeURIComponent(safeLocalNextPath(next) || '/community')}`;
 }
@@ -11847,7 +11925,7 @@ function renderAccountDeletePage(user) {
   const what = `<ul class="atm-del-list">
         <li>Your ATM account, @username, display name, email address and avatar choice</li>
         <li>Your Poker Profile (it leaves the Community Wall and your /players page), plus any older Poker Profiles submitted with your verified email address</li>
-        <li>Photos you uploaded to those profiles (removed from our image storage automatically, usually within an hour)</li>
+        <li>Photos you uploaded to those profiles (removed from our image storage within 30 days)</li>
         <li>Your Fish Tank posts, replies and likes</li>
         <li>Your blocks and the reports you filed, and every signed-in session</li>
       </ul>
@@ -11928,7 +12006,7 @@ function renderAccountPage(user, linkedProfile, candidates, avatarState = null, 
     <div class="atm-auth-card">
       <p class="eyebrow">Signed in</p>
       <h1>MY ATM</h1>
-      ${user.username_normalized && !userHasCurrentTerms(user) ? `<div class="atm-blocked" role="note"><p><strong>Updated Terms:</strong> confirm you're 21+ and accept the updated Terms to keep posting.</p><a class="atm-btn" href="${escapeHtml(termsUrlFor('/account'))}">REVIEW &amp; ACCEPT</a></div>` : ''}
+      ${user.username_normalized && !userTermsSatisfied(user) ? `<div class="atm-blocked" role="note"><p><strong>Updated Terms:</strong> confirm you're 21+ and accept the updated Terms to keep posting.</p><a class="atm-btn" href="${escapeHtml(termsUrlFor('/account'))}">REVIEW &amp; ACCEPT</a></div>` : ''}
       <div class="atm-handle">@${escapeHtml(user.username || '')}</div>
       <p>${escapeHtml(user.display_name || '')}</p>
       <p><span class="atm-verified">✓ Verified email</span><span class="muted">${escapeHtml(user.email)}</span></p>
@@ -12230,7 +12308,7 @@ async function requireProfileCreatorJson(req, res) {
   const user = await requireVerifiedUserJson(req, res);
   if (!user) return null;
   if (!user.username_normalized) { sendAuthJson(res, 403, { error: 'Choose your @username first.' }); return null; }
-  if (!userHasCurrentTerms(user)) { sendAuthJson(res, 403, { error: 'Please accept the updated Terms first.', code: 'terms_required', setup_url: termsUrlFor('/ai-profile-generator') }); return null; }
+  if (!userTermsSatisfied(user)) { sendAuthJson(res, 403, { error: 'Please accept the updated Terms first.', code: 'terms_required', setup_url: termsUrlFor('/ai-profile-generator') }); return null; }
   if (await getUserProfileLink(user.id)) { sendAuthJson(res, 409, { error: 'You already have a Poker Profile.' }); return null; }
   return user;
 }
@@ -13059,7 +13137,7 @@ function readCommunityJsonBody(req) {
 function communityViewerState(user) {
   if (!user || user.status !== 'active' || !user.email_verified_at) return 'anon';
   if (!user.username_normalized) return 'setup';
-  return userHasCurrentTerms(user) ? 'writer' : 'terms';
+  return userTermsSatisfied(user) ? 'writer' : 'terms';
 }
 
 // Returns the user, or writes 401/403 JSON and returns null.
@@ -14578,7 +14656,7 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
     const aiUser = await getCurrentUser(req);
     if (!aiUser || !aiUser.email_verified_at) { sendAuthRedirect(res, '/login?next=/ai-profile-generator'); return; }
     if (!aiUser.username_normalized) { sendAuthRedirect(res, '/account/setup?next=/ai-profile-generator'); return; }
-    if (!userHasCurrentTerms(aiUser)) { sendAuthRedirect(res, termsUrlFor('/ai-profile-generator')); return; }
+    if (!userTermsSatisfied(aiUser)) { sendAuthRedirect(res, termsUrlFor('/ai-profile-generator')); return; }
     try {
       const link = await getUserProfileLink(aiUser.id);
       sendAuthHtml(res, link ? renderPokerProfileExistsPage() : renderAIFirstProfilePage(await getPublishedWildlifeForProfiles()));
@@ -15420,9 +15498,8 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
     try {
       const id = pathname.split('/').pop();
       const all = await loadSubmissions();
-      const filtered = all.filter((x) => x.id !== id);
-      if (filtered.length === all.length) throw new Error('Submission not found.');
-      await saveSubmissions(filtered);
+      if (!all.some((x) => x.id === id)) throw new Error('Submission not found.');
+      await deleteSubmissionById(id);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
     } catch (error) {
@@ -15757,10 +15834,12 @@ module.exports = {
   updateMediaDeletionItem,
   loadSubmissions,
   saveSubmissions,
+  deleteSubmissionById,
   insertPlayerSubmissionRow,
   recordUserTermsAcceptance,
   getUserTermsVersion,
   ACCOUNT_TERMS_VERSION,
+  termsReacceptanceEnforced,
   isNativeAppRequest,
   isPublicStaticPath,
   NATIVE_APP_UA_MARKER,

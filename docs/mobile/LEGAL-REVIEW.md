@@ -14,10 +14,10 @@ Pages (rendered by `server.js`, branch `feature/mobile-phase1`):
 ## Questions for counsel
 
 1. **Age 21+ by self-declaration.** Is a checkbox enough, given poker/gambling-adjacent content and US state app-store laws (Texas SB 2420, Utah, Louisiana)? Must we read the store age signal (Apple Declared Age Range, Google Play Age Signals) and block minors? See COMPLIANCE.md "Age requirements".
-2. **Terms re-acceptance.** Existing users must accept Terms version `2026-12` before posting (logged in `consent_log`, `source_feature: terms_update`). Is this sufficient notice of the change, or do we also need an email?
+2. **Terms re-acceptance** (built, switched off until you approve; enabled with `ATM_ENFORCE_TERMS_REACCEPTANCE=1`). Once on, existing users must accept Terms version `2026-12` before posting (logged in `consent_log`, `source_feature: terms_update`). Is this sufficient notice of the change, or do we also need an email?
 3. **OpenAI as processor.** Each AI feature asks for checkbox consent naming OpenAI; we send only the text typed for that feature, never the email. Is the Privacy wording adequate for Apple 5.1.2(i), GDPR-style processor disclosure (if EU users are in scope) and the Play Data safety "shared" question?
 4. **Consent-log IP and city.** Retained after account deletion "as a legal compliance requirement". Is that a valid basis and retention period? Should it be declared as Approximate/Coarse location in the store forms?
-5. **Account deletion scope.** We delete the linked profile and older unclaimed profiles with the same verified email, queue photo deletion, and keep consent logs and anonymous Rail posts. The Privacy Policy says photos go "usually within an hour, and in any case within 30 days". OK?
+5. **Account deletion scope.** We delete the linked profile and older unclaimed profiles with the same verified email, queue photo deletion, and keep consent logs and anonymous Rail posts. The Privacy Policy says photos are removed "within 30 days" (Cloudinary removal is manual until `CLOUDINARY_API_KEY`/`SECRET` are set; see MODERATION.md). OK?
 6. **AI output reports.** Store an excerpt of the AI text plus a hashed IP for signed-out reporters. Disclosure adequate?
 7. **App-store review accounts.** Disclosed in the Privacy Policy. Any concern?
 8. **Website analytics** (IP geolocation, website only; the apps run none). Cookie/consent banner needed for any jurisdiction we target?

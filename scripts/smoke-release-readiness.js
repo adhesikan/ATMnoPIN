@@ -127,9 +127,27 @@ async function main() {
   check('admin login', r.status === 200 && /^admin_session=/.test(admin));
 
   // ─────────────────────────────────────────────────────────────────────────
-  console.log('\nUpdated Terms gate (existing users)');
+  console.log('\nUpdated Terms: NOT enforced on existing users by default (pending legal review)');
   const alice = await makeUser('alice@example.com', { username: 'alice', display_name: 'Alice' });
   const old = await makeUser('olduser@example.com', { username: 'olduser', display_name: 'Old', terms: false });
+  delete process.env.ATM_ENFORCE_TERMS_REACCEPTANCE;
+  check('enforcement is off by default', app.termsReacceptanceEnforced() === false);
+  r = await request('POST', '/api/community/posts', { cookie: old.cookie, body: { channel: 'general', body: 'pre-update user posts while enforcement is off' } });
+  const oldFreePost = r.json && r.json.post;
+  check('enforcement off: pre-update user can post', r.status === 201 || r.status === 200, `${r.status} ${JSON.stringify(r.json)}`);
+  r = await request('POST', `/api/community/posts/${oldFreePost && oldFreePost.id}/like`, { cookie: old.cookie, body: {} });
+  check('enforcement off: pre-update user can like', r.status === 200, String(r.status));
+  r = await request('GET', '/community', { cookie: old.cookie });
+  check('enforcement off: composer shown, no terms invite', r.text.includes('<textarea') && !r.text.includes('/account/terms'));
+  r = await request('GET', '/account', { cookie: old.cookie });
+  check('enforcement off: no "Updated Terms" prompt in My ATM', r.status === 200 && !r.text.includes('Updated Terms:'));
+  r = await request('GET', '/ai-profile-generator', { cookie: old.cookie });
+  check('enforcement off: AI profile generator not redirected to terms', !(r.status === 302 && /\/account\/terms/.test(r.headers.location || '')), `${r.status} ${r.headers.location}`);
+  check('enforcement off: no acceptance row was created', (await app.getUserTermsVersion(old.user.id)) === null);
+
+  console.log('\nUpdated Terms gate (existing users) with ATM_ENFORCE_TERMS_REACCEPTANCE=1');
+  process.env.ATM_ENFORCE_TERMS_REACCEPTANCE = '1';
+  check('enforcement switch is read per request', app.termsReacceptanceEnforced() === true);
   r = await request('POST', '/api/community/posts', { cookie: old.cookie, body: { channel: 'general', body: 'hello' } });
   check('pre-update user: post → 403 terms_required', r.status === 403 && r.json.code === 'terms_required' && /\/account\/terms/.test(r.json.setup_url || ''), `${r.status} ${JSON.stringify(r.json)}`);
   r = await request('POST', '/api/community/posts', { cookie: alice.cookie, body: { channel: 'general', body: 'Alice first' } });
@@ -158,6 +176,7 @@ async function main() {
   check('after accepting: post allowed', r.status === 201 || r.status === 200, String(r.status));
   await sleep(100);
   check('terms update logged in consent_log', count("SELECT COUNT(*) AS n FROM consent_log WHERE consent_type = 'account_terms_age21' AND source_feature = 'terms_update'") === 1);
+  delete process.env.ATM_ENFORCE_TERMS_REACCEPTANCE;
 
   // ─────────────────────────────────────────────────────────────────────────
   console.log('\nExplicit OpenAI consent');
@@ -230,7 +249,7 @@ async function main() {
     check('profile claimed by another account is not owned', !owned.includes(claimedByOther.id));
     await request('POST', '/api/community/posts', { cookie: dan.cookie, body: { channel: 'general', body: 'Dan post' } });
     r = await request('GET', '/account/delete', { cookie: dan.cookie });
-    check('delete page explains older profiles + photo removal', r.text.includes('older Poker Profiles submitted with your verified email') && r.text.includes('removed from our image storage automatically'));
+    check('delete page explains older profiles + photo removal', r.text.includes('older Poker Profiles submitted with your verified email') && r.text.includes('removed from our image storage within 30 days'));
     r = await request('POST', '/api/account/delete', { cookie: dan.cookie, body: { confirm: 'DELETE' } });
     check('account deletion → 200', r.status === 200, `${r.status} ${r.text.slice(0, 120)}`);
     const remaining = new Set((await app.loadSubmissions()).map((s) => s.id));
@@ -296,6 +315,58 @@ async function main() {
   ]);
   ids = new Set((await app.loadSubmissions()).map((s) => s.slug));
   check('concurrent saves + insert all succeed, nothing lost', results.every((x) => x.status === 'fulfilled') && ids.has('c1') && ids.has('brand-new') && !ids.has('erin'));
+
+  console.log('\nConcurrent profile saves: no lost updates, no delete-all');
+  const px = profile({ email: 'px@example.com', slug: 'px' });
+  const py = profile({ email: 'py@example.com', slug: 'py' });
+  await app.insertPlayerSubmissionRow(px);
+  await app.insertPlayerSubmissionRow(py);
+  const rowOf = async (id) => (await app.loadSubmissions()).find((s) => s.id === id);
+  const editIn = (list, id, patch) => list.map((s) => (s.id === id ? { ...s, ...patch } : s));
+  const total = async () => (await app.loadSubmissions()).length;
+  // Two requests load, then edit DIFFERENT rows.
+  let A = await app.loadSubmissions(); let B = await app.loadSubmissions();
+  await app.saveSubmissions(editIn(A, px.id, { city: 'Ledyard' }));
+  await app.saveSubmissions(editIn(B, py.id, { city: 'Mashantucket' }));
+  check('different rows: both edits kept', (await rowOf(px.id)).city === 'Ledyard' && (await rowOf(py.id)).city === 'Mashantucket');
+  // Two requests edit DIFFERENT fields of the SAME row.
+  A = await app.loadSubmissions(); B = await app.loadSubmissions();
+  await app.saveSubmissions(editIn(A, px.id, { favorite_casino: 'Foxwoods' }));
+  await app.saveSubmissions(editIn(B, px.id, { nickname: 'River Rat' }));
+  let x = await rowOf(px.id);
+  check('same row, different fields: both edits kept (three-way merge)', x.favorite_casino === 'Foxwoods' && x.nickname === 'River Rat' && x.city === 'Ledyard', JSON.stringify({ c: x.favorite_casino, n: x.nickname, city: x.city }));
+  // A stale, unchanged copy never overwrites a newer edit.
+  A = await app.loadSubmissions();
+  B = await app.loadSubmissions();
+  await app.saveSubmissions(editIn(B, px.id, { tagline: 'newer edit' }));
+  await app.saveSubmissions(A);
+  check('stale unchanged save does not revert a newer edit', (await rowOf(px.id)).tagline === 'newer edit');
+  // The same thing in parallel.
+  A = await app.loadSubmissions(); B = await app.loadSubmissions();
+  const par = await Promise.allSettled([
+    app.saveSubmissions(editIn(A, px.id, { bio: 'parallel A' })),
+    app.saveSubmissions(editIn(B, py.id, { bio: 'parallel B' })),
+    app.insertPlayerSubmissionRow(profile({ email: 'pz@example.com', slug: 'pz' })),
+  ]);
+  ids = new Set((await app.loadSubmissions()).map((s) => s.slug));
+  check('parallel saves of different rows + insert: all kept', par.every((p) => p.status === 'fulfilled') && (await rowOf(px.id)).bio === 'parallel A' && (await rowOf(py.id)).bio === 'parallel B' && ids.has('pz'));
+  // No delete-all fallback.
+  let n0 = await total();
+  await app.saveSubmissions([]);
+  check('saving an empty list deletes nothing', (await total()) === n0, `${n0} -> ${await total()}`);
+  await app.saveSubmissions([profile({ email: 'seedish@example.com', slug: 'seedish' })]);
+  check('saving only new (untagged) rows deletes nothing', (await total()) === n0 + 1);
+  // Admin delete removes exactly one row, even with a concurrent insert.
+  n0 = await total();
+  const [delRes] = await Promise.all([
+    request('DELETE', `/api/admin/submissions/${py.id}`, { cookie: admin }),
+    app.insertPlayerSubmissionRow(profile({ email: 'during-delete@example.com', slug: 'during-delete' })),
+  ]);
+  ids = new Set((await app.loadSubmissions()).map((s) => s.slug));
+  check('admin delete removes only that profile; concurrent insert kept', delRes.status === 200 && !ids.has('py') && ids.has('during-delete') && ids.has('px') && (await total()) === n0, `${delRes.status} ${n0} -> ${await total()}`);
+  // An edit that loaded before the delete does not bring the profile back.
+  await app.saveSubmissions(editIn(B, py.id, { bio: 'edited after delete' }));
+  check('stale edit does not resurrect an admin-deleted profile', !(await rowOf(py.id)));
 
   // ─────────────────────────────────────────────────────────────────────────
   console.log('\nApp-review accounts + passes');
