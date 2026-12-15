@@ -39,9 +39,33 @@ process.env.ADMIN_EMAIL = 'ci-admin@example.com';
 process.env.ADMIN_PASSWORD = 'ci-only-not-a-secret';
 process.env.PORT = process.env.PORT || '3000';
 
-global.fetch = async () => ({ ok: false, status: 503, json: async () => ({}), text: async () => '' });
+// CI_ACCEPTANCE=1 (iOS simulator acceptance run only): email goes to an
+// in-memory stub instead of Resend, so sign-in codes and moderator alerts can
+// be checked by the UI tests. Nothing leaves the runner.
+const ACCEPTANCE = process.env.CI_ACCEPTANCE === '1';
+const capturedCodes = new Map(); // email -> latest 6-digit code
+const capturedModeratorMail = []; // subjects only
+if (ACCEPTANCE) {
+  process.env.RESEND_API_KEY = 'ci-stub-not-a-key';
+  process.env.AUTH_EMAIL_FROM = 'ATM CI <ci@example.com>';
+}
+let mailSeq = 0;
+global.fetch = async (url, opts = {}) => {
+  if (ACCEPTANCE && String(url).startsWith('https://api.resend.com/')) {
+    try {
+      const b = JSON.parse(String(opts.body || '{}'));
+      const m = /code: (\d{6})/.exec(String(b.subject || ''));
+      if (m) capturedCodes.set(String((b.to || [])[0] || '').toLowerCase(), m[1]);
+      else capturedModeratorMail.push(String(b.subject || ''));
+    } catch (_) {}
+    mailSeq += 1;
+    return { ok: true, status: 200, json: async () => ({ id: 'ci-mail-' + mailSeq }), text: async () => '' };
+  }
+  return { ok: false, status: 503, json: async () => ({}), text: async () => '' };
+};
 
 const app = require(path.join(__dirname, '..', '..', 'server.js'));
+const acc = ACCEPTANCE ? require('./ci-acceptance-control.cjs')(app, { capturedCodes, capturedModeratorMail }) : null;
 
 const logFile = process.env.REQUEST_LOG;
 if (logFile) {
@@ -167,7 +191,10 @@ const siteHandlers = app.server.listeners('request');
 app.server.removeAllListeners('request');
 app.server.on('request', (req, res) => {
   const p = String(req.url || '').split('?')[0];
+  if (acc && p.startsWith('/__ci/')) { acc.route(req, res, p); return; }
   if (p.startsWith('/__ci/')) log(`${req.method} ${p} app=${String(req.headers['user-agent'] || '').includes(app.NATIVE_APP_UA_MARKER) ? 1 : 0}`);
+  if (acc && acc.networkDown()) { req.socket.destroy(); return; }
+  if (acc && req.method === 'GET' && String(req.headers['user-agent'] || '').includes(app.NATIVE_APP_UA_MARKER)) acc.injectDriver(res);
   if (p === '/__ci/bridge') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(BRIDGE_PAGE);
@@ -220,6 +247,7 @@ const foreignHandler = (req, res) => {
     channelSlug: 'general',
     body: 'Synthetic CI post: rivered again. This account and post exist only on the build runner.',
   }).catch((err) => console.log('seed post skipped:', err.message));
+  if (acc) await acc.seed(user);
   console.log('Synthetic CI server ready (temp SQLite, no external services).');
 })().catch((err) => {
   console.error('CI server failed:', err);

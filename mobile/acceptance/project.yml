@@ -1,0 +1,42 @@
+# XcodeGen spec for the CI-only iOS acceptance test runner. Generated on the
+# runner (brew install xcodegen); nothing here ships in the app. Simulator
+# builds are ad-hoc signed ("-"): no team, no certificates.
+name: ATMAcceptance
+options:
+  bundleIdPrefix: com.atmwithnopin.ci
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    GENERATE_INFOPLIST_FILE: YES
+targets:
+  AcceptanceHost:
+    type: application
+    platform: iOS
+    sources: [Host]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.atmwithnopin.ci.acceptancehost
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+  AcceptanceUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [AcceptanceUITests]
+    dependencies:
+      - target: AcceptanceHost
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.atmwithnopin.ci.acceptanceuitests
+        TEST_TARGET_NAME: AcceptanceHost
+schemes:
+  AcceptanceUITests:
+    build:
+      targets:
+        AcceptanceHost: all
+        AcceptanceUITests: [test]
+    test:
+      targets: [AcceptanceUITests]
