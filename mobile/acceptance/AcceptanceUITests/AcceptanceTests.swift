@@ -19,6 +19,8 @@ final class AcceptanceTests: XCTestCase {
   lazy var base = env["CI_BASE"] ?? "https://localhost:3443"
   lazy var outDir = env["SHOT_DIR"] ?? NSTemporaryDirectory()
   lazy var device = env["DEVICE_LABEL"] ?? "device"
+  /// Optional subset (TEST_RUNNER_ONLY=AUTH-1,BLOCK-1): other scenarios are not run or reported.
+  lazy var only = Set((env["ONLY"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
   let app = XCUIApplication(bundleIdentifier: "com.atmwithnopin.app")
   let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
   var shotN = 0
@@ -175,6 +177,7 @@ final class AcceptanceTests: XCTestCase {
   }
 
   func scenario(_ id: String, _ name: String, _ body: () throws -> String) {
+    if !only.isEmpty && !only.contains(id) { return }
     let started = Date()
     var status = "pass", detail = ""
     // Leftovers from an earlier failure (native alert, open dialog, keyboard).
@@ -470,7 +473,10 @@ final class AcceptanceTests: XCTestCase {
       let reply = "Acceptance reply from \(device)"
       try typeInto("#cmReply", reply)
       hideKeyboard()
+      let replySeq = lastSeq()
       try tap("form.cm-box button[type=submit]")
+      // A successful reply reloads the page; scripts sent to the unloading page never answer.
+      try waitLoad(after: replySeq, path: "/community/post/")
       try waitFor("reply shown") { jsBool("return document.body.innerText.indexOf(\(jsonString(reply))) >= 0 && !document.getElementById('cmReply').value;") }
       try tap("[data-like-count]")
       try waitFor("like registered") { jsBool("var b = document.querySelector('[aria-pressed=\"true\"] [data-like-count], [aria-pressed=\"true\"][data-like-count]'); return !!b || !!document.querySelector('.is-liked');") }
@@ -528,7 +534,10 @@ final class AcceptanceTests: XCTestCase {
       usleep(400_000)
       try tap(".cm-menu-list button[data-block-user]")
       let alert = app.alerts.firstMatch
-      if !alert.waitForExistence(timeout: 8) { throw Fail(reason: "no confirmation dialog") }
+      if !alert.waitForExistence(timeout: 8) {
+        try? app.debugDescription.write(toFile: (outDir as NSString).appendingPathComponent("\(device)-block-tree.txt"), atomically: true, encoding: .utf8)
+        throw Fail(reason: "no confirmation dialog")
+      }
       shot("block-confirm")
       let ok = alert.buttons["OK"].exists ? alert.buttons["OK"] : alert.buttons.element(boundBy: alert.buttons.count - 1)
       ok.tap()

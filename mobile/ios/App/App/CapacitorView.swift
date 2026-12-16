@@ -1,5 +1,6 @@
 import SwiftUI
 import Capacitor
+import WebKit
 
 public struct CapacitorView: UIViewControllerRepresentable {
     public func makeUIViewController(context: Context) -> CAPBridgeViewController {
@@ -18,7 +19,30 @@ public struct CapacitorView: UIViewControllerRepresentable {
 /// wait for a dismissal in progress to finish first.
 final class AppBridgeViewController: CAPBridgeViewController {
     override func present(_ vc: UIViewController, animated: Bool, completion: (() -> Void)? = nil) {
-        presentFromTop(vc, animated: animated, completion: completion, attempt: 0)
+        // CI-DIAGNOSTIC (ci/ios-acceptance only; not part of fix/ios-js-dialog-presenter)
+        NSLog("[ATMPresent] present %@ presented=%@ window=%@ appState=%ld",
+              String(describing: type(of: vc)),
+              presentedViewController.map { String(describing: type(of: $0)) } ?? "nil",
+              view.window == nil ? "nil" : "ok",
+              UIApplication.shared.applicationState.rawValue)
+        presentFromTop(vc, animated: animated, completion: {
+            NSLog("[ATMPresent] presented %@ visible=%@", String(describing: type(of: vc)), vc.view.window == nil ? "no" : "yes")
+            completion?()
+        }, attempt: 0)
+    }
+
+    // CI-DIAGNOSTIC: log WebKit's confirm() requests and their answers.
+    private var dialogProbe: DialogProbe?
+    override func capacitorDidLoad() {
+        super.capacitorDidLoad()
+        if let wv = webView, let original = wv.uiDelegate {
+            let probe = DialogProbe(original: original)
+            dialogProbe = probe
+            wv.uiDelegate = probe
+            NSLog("[ATMPresent] probe installed")
+        } else {
+            NSLog("[ATMPresent] probe NOT installed")
+        }
     }
 
     private func presentFromTop(_ vc: UIViewController, animated: Bool, completion: (() -> Void)?, attempt: Int) {
@@ -44,6 +68,26 @@ final class AppBridgeViewController: CAPBridgeViewController {
         } else {
             NSLog("[ATMPresent] presenting %@ over %@", String(describing: type(of: vc)), String(describing: type(of: presenter)))
             presenter.present(vc, animated: animated, completion: completion)
+        }
+    }
+}
+
+// CI-DIAGNOSTIC: forwards everything to Capacitor's delegate, logging confirm().
+final class DialogProbe: NSObject, WKUIDelegate {
+    weak var original: WKUIDelegate?
+    init(original: WKUIDelegate) { self.original = original }
+    override func responds(to aSelector: Selector!) -> Bool {
+        super.responds(to: aSelector) || (original?.responds(to: aSelector) ?? false)
+    }
+    override func forwardingTarget(for aSelector: Selector!) -> Any? { original }
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        NSLog("[ATMPresent] confirm requested main=%@ delegate=%@", frame.isMainFrame ? "yes" : "no", original == nil ? "nil" : "ok")
+        guard let o = original, o.responds(to: #selector(WKUIDelegate.webView(_:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))) else {
+            completionHandler(false); return
+        }
+        o.webView?(webView, runJavaScriptConfirmPanelWithMessage: message, initiatedByFrame: frame) { ok in
+            NSLog("[ATMPresent] confirm answered %@", ok ? "true" : "false")
+            completionHandler(ok)
         }
     }
 }

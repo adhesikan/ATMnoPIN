@@ -24,6 +24,14 @@ on:
         description: "Xcode version on that runner"
         type: string
         default: "27.1"
+      only:
+        description: "Comma-separated scenario ids to run (empty = all)"
+        type: string
+        default: ""
+      devices:
+        description: "Devices to run: large,small"
+        type: string
+        default: "large,small"
   push:
     branches: [ci/ios-acceptance]
 
@@ -119,6 +127,9 @@ jobs:
           echo "CI_CA=$d/ca.pem" >> "$GITHUB_ENV"
 
       - name: Acceptance tests (large + small iPhone)
+        env:
+          ACCEPTANCE_ONLY: ${{ inputs.only || '' }}
+          ACCEPTANCE_DEVICES: ${{ inputs.devices || 'large,small' }}
         run: OUT="$RUNNER_TEMP/acceptance" bash "$APP_DIR/scripts/ci-ios-acceptance.sh"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

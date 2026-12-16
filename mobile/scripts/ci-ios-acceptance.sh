@@ -72,7 +72,7 @@ run_device() { # label runtime-id devicetype-id name small(0/1) record(0/1)
     sleep 2
   fi
   local started=$(date +%s)
-  TEST_RUNNER_SHOT_DIR="$OUT" TEST_RUNNER_DEVICE_LABEL="$label" TEST_RUNNER_DEVICE_SMALL="$small" TEST_RUNNER_CI_BASE="https://localhost:3443" \
+  TEST_RUNNER_SHOT_DIR="$OUT" TEST_RUNNER_DEVICE_LABEL="$label" TEST_RUNNER_DEVICE_SMALL="$small" TEST_RUNNER_CI_BASE="https://localhost:3443" TEST_RUNNER_ONLY="${ACCEPTANCE_ONLY:-}" \
     xcodebuild test-without-building -xctestrun "$xctestrun" -destination "id=$udid" \
     -resultBundlePath "$OUT/$label.xcresult" > "$OUT/$label-xcodebuild.log" 2>&1
   local rc=$?
@@ -93,8 +93,13 @@ run_device() { # label runtime-id devicetype-id name small(0/1) record(0/1)
   echo "::endgroup::"
 }
 
-run_device large "$(echo "$large" | cut -f1)" "$(echo "$large" | cut -f3)" "$(echo "$large" | cut -f4)" 0 1
-if [ -n "$small" ]; then
+DEVICES="${ACCEPTANCE_DEVICES:-large,small}"
+case ",$DEVICES," in *,large,*) ;; *) large="" ;; esac
+case ",$DEVICES," in *,small,*) ;; *) skip_small=1 ;; esac
+[ -n "$large" ] && run_device large "$(echo "$large" | cut -f1)" "$(echo "$large" | cut -f3)" "$(echo "$large" | cut -f4)" 0 1
+if [ -n "${skip_small:-}" ]; then
+  echo "small device not requested"
+elif [ -n "$small" ]; then
   run_device small "$(echo "$small" | cut -f1)" "$(echo "$small" | cut -f3)" "$(echo "$small" | cut -f4)" 1 0
 else
   echo '{"id":"DEVICE-SMALL","name":"Small iPhone screen","status":"untested","detail":"no small iPhone model (SE, mini, 16e, 17e) on any installed simulator runtime","device":"small","seconds":0}' > "$OUT/small-results.jsonl"
