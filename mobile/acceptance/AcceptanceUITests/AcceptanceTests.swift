@@ -496,7 +496,13 @@ final class AcceptanceTests: XCTestCase {
       shot("share-sheet")
       if app.buttons["Close"].exists { app.buttons["Close"].tap() }
       else if app.navigationBars["UIActivityContentView"].buttons.firstMatch.exists { app.navigationBars["UIActivityContentView"].buttons.firstMatch.tap() }
-      else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap() }
+      else {
+        // Older runtimes (small iPhone): no Close button. Swipe the sheet down,
+        // then tap outside it if it is still there.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.55)).press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98)))
+        usleep(1_000_000)
+        if sheet.exists || app.buttons["Copy"].exists || app.cells["Copy"].exists { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap() }
+      }
       try waitFor("share sheet dismissed", timeout: 8) { !(sheet.exists || app.buttons["Copy"].exists || app.cells["Copy"].exists) }
       _ = try js("return 1;")
       return "share sheet opened and dismissed; page still responsive"

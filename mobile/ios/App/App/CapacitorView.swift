@@ -20,13 +20,15 @@ public struct CapacitorView: UIViewControllerRepresentable {
 final class AppBridgeViewController: CAPBridgeViewController {
     override func present(_ vc: UIViewController, animated: Bool, completion: (() -> Void)? = nil) {
         // CI-DIAGNOSTIC (ci/ios-acceptance only; not part of fix/ios-js-dialog-presenter)
-        NSLog("[ATMPresent] present %@ presented=%@ window=%@ appState=%ld",
-              String(describing: type(of: vc)),
-              presentedViewController.map { String(describing: type(of: $0)) } ?? "nil",
+        var chain: [String] = []
+        var c = presentedViewController
+        while let x = c { chain.append("\(type(of: x))\(x.isBeingDismissed ? "(dismissing)" : "")\(x.view.window == nil ? "(nowindow)" : "")"); c = x.presentedViewController }
+        atmDiag("present %@ chain=[%@] window=%@ appState=%ld",
+              String(describing: type(of: vc)), chain.joined(separator: ","),
               view.window == nil ? "nil" : "ok",
               UIApplication.shared.applicationState.rawValue)
         presentFromTop(vc, animated: animated, completion: {
-            NSLog("[ATMPresent] presented %@ visible=%@", String(describing: type(of: vc)), vc.view.window == nil ? "no" : "yes")
+            atmDiag("presented %@ visible=%@", String(describing: type(of: vc)), vc.view.window == nil ? "no" : "yes")
             completion?()
         }, attempt: 0)
     }
@@ -39,9 +41,9 @@ final class AppBridgeViewController: CAPBridgeViewController {
             let probe = DialogProbe(original: original)
             dialogProbe = probe
             wv.uiDelegate = probe
-            NSLog("[ATMPresent] probe installed")
+            atmDiag("probe installed")
         } else {
-            NSLog("[ATMPresent] probe NOT installed")
+            atmDiag("probe NOT installed")
         }
     }
 
@@ -49,7 +51,7 @@ final class AppBridgeViewController: CAPBridgeViewController {
         var presenter: UIViewController = self
         while let next = presenter.presentedViewController {
             if next.isBeingDismissed && attempt < 10 {
-                NSLog("[ATMPresent] waiting for %@ to dismiss before presenting %@", String(describing: type(of: next)), String(describing: type(of: vc)))
+                atmDiag("waiting for %@ to dismiss before presenting %@", String(describing: type(of: next)), String(describing: type(of: vc)))
                 if let coordinator = next.transitionCoordinator {
                     coordinator.animate(alongsideTransition: nil) { [weak self] _ in
                         self?.presentFromTop(vc, animated: animated, completion: completion, attempt: attempt + 1)
@@ -66,7 +68,7 @@ final class AppBridgeViewController: CAPBridgeViewController {
         if presenter === self {
             super.present(vc, animated: animated, completion: completion)
         } else {
-            NSLog("[ATMPresent] presenting %@ over %@", String(describing: type(of: vc)), String(describing: type(of: presenter)))
+            atmDiag("presenting %@ over %@", String(describing: type(of: vc)), String(describing: type(of: presenter)))
             presenter.present(vc, animated: animated, completion: completion)
         }
     }
@@ -81,13 +83,23 @@ final class DialogProbe: NSObject, WKUIDelegate {
     }
     override func forwardingTarget(for aSelector: Selector!) -> Any? { original }
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-        NSLog("[ATMPresent] confirm requested main=%@ delegate=%@", frame.isMainFrame ? "yes" : "no", original == nil ? "nil" : "ok")
+        atmDiag("confirm requested main=%@ delegate=%@", frame.isMainFrame ? "yes" : "no", original == nil ? "nil" : "ok")
         guard let o = original, o.responds(to: #selector(WKUIDelegate.webView(_:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))) else {
             completionHandler(false); return
         }
         o.webView?(webView, runJavaScriptConfirmPanelWithMessage: message, initiatedByFrame: frame) { ok in
-            NSLog("[ATMPresent] confirm answered %@", ok ? "true" : "false")
+            atmDiag("confirm answered %@", ok ? "true" : "false")
             completionHandler(ok)
         }
     }
+}
+
+// CI-DIAGNOSTIC: os_log message text is unreadable on the CI runner, so write to
+// Documents/atm-diag.log; ci-ios-acceptance.sh copies it out of the app container.
+func atmDiag(_ format: String, _ args: CVarArg...) {
+    let line = String(format: "%@ ", ISO8601DateFormatter().string(from: Date())) + String(format: format, arguments: args) + "\n"
+    guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+    let url = dir.appendingPathComponent("atm-diag.log")
+    if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
+    else { try? line.data(using: .utf8)!.write(to: url) }
 }
