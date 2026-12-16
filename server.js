@@ -13624,6 +13624,17 @@ function renderSafetyWidget(loginUrl) {
       </div>
     </form>
   </dialog>
+  <dialog class="atm-report" id="atmBlockDlg" aria-labelledby="atmBlockTitle" aria-describedby="atmBlockText">
+    <form method="dialog" id="atmBlockForm">
+      <h2 id="atmBlockTitle">Block <span id="atmBlockName"></span>?</h2>
+      <p class="atm-report-note" id="atmBlockText">You won\u2019t see their Fish Tank posts or replies. You can unblock them from My ATM.</p>
+      <p class="atm-report-msg" id="atmBlockMsg" role="status" aria-live="polite"></p>
+      <div class="atm-report-row">
+        <button type="button" class="secondary" id="atmBlockCancel">Cancel</button>
+        <button type="submit" id="atmBlockConfirm">Block</button>
+      </div>
+    </form>
+  </dialog>
   <script>
   (function () {
     var loginUrl = ${inlineScriptJson(loginUrl)};
@@ -13642,15 +13653,56 @@ function renderSafetyWidget(loginUrl) {
       if (res.status === 403 && res.data.setup_url) { window.location.href = res.data.setup_url; return true; }
       return false;
     }
-    function openDlg() { if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', ''); }
-    function closeDlg() { if (dlg.close) dlg.close(); else dlg.removeAttribute('open'); }
+    function openModal(d) { if (d.showModal) { if (!d.open) d.showModal(); } else d.setAttribute('open', ''); }
+    function closeModal(d) { if (d.close) { if (d.open) d.close(); } else d.removeAttribute('open'); }
+    function openDlg() { openModal(dlg); }
+    function closeDlg() { closeModal(dlg); }
+    // Block confirmation is an in-page dialog, not window.confirm(): in the iOS
+    // app WebKit can leave confirm() unanswered after a relaunch, freezing the page.
+    var bDlg = document.getElementById('atmBlockDlg');
+    var bForm = document.getElementById('atmBlockForm');
+    var bMsg = document.getElementById('atmBlockMsg');
+    var bConfirm = document.getElementById('atmBlockConfirm');
+    var bCancel = document.getElementById('atmBlockCancel');
+    var blockTarget = null, blockDone = null, blockBusy = false, blockReturnFocus = null;
     function block(username, done) {
-      if (!window.confirm('Block @' + username + '? You won\u2019t see their Fish Tank posts or replies. You can unblock them from My ATM.')) return;
-      post('/api/community/users/' + encodeURIComponent(username) + '/block').then(function (res) {
-        if (!res.ok) { if (!authRedirect(res)) window.alert(res.data.error || 'Could not block this account.'); return; }
-        if (done) done(); else window.location.reload();
-      }).catch(function () { window.alert('Network error. Please try again.'); });
+      if (blockBusy) return;
+      blockTarget = username; blockDone = done || null;
+      document.getElementById('atmBlockName').textContent = '@' + username;
+      bMsg.textContent = ''; bConfirm.disabled = false; bCancel.disabled = false;
+      blockReturnFocus = document.activeElement;
+      closeDlg();
+      openModal(bDlg);
+      bCancel.focus();
     }
+    function endBlock() {
+      closeModal(bDlg);
+      blockTarget = null; blockDone = null;
+      if (blockReturnFocus && document.contains(blockReturnFocus) && blockReturnFocus.focus) blockReturnFocus.focus();
+      blockReturnFocus = null;
+    }
+    bCancel.addEventListener('click', function () { if (!blockBusy) endBlock(); });
+    // Esc closes a modal dialog; don't let it close one mid-request.
+    bDlg.addEventListener('cancel', function (e) { if (blockBusy) e.preventDefault(); else { e.preventDefault(); endBlock(); } });
+    bForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (blockBusy || !blockTarget) return;
+      blockBusy = true; bConfirm.disabled = true; bCancel.disabled = true; bMsg.textContent = 'Blocking\u2026';
+      var done = blockDone;
+      post('/api/community/users/' + encodeURIComponent(blockTarget) + '/block').then(function (res) {
+        if (!res.ok) {
+          blockBusy = false; bConfirm.disabled = false; bCancel.disabled = false;
+          if (authRedirect(res)) return;
+          bMsg.textContent = res.data.error || 'Could not block this account. Please try again.';
+          return;
+        }
+        bMsg.textContent = 'Blocked.';
+        if (done) { blockBusy = false; endBlock(); done(); } else window.location.reload();
+      }).catch(function () {
+        blockBusy = false; bConfirm.disabled = false; bCancel.disabled = false;
+        bMsg.textContent = 'Network error. Please try again.';
+      });
+    });
     document.addEventListener('click', function (e) {
       var t = e.target.closest ? e.target : null;
       if (!t) return;
