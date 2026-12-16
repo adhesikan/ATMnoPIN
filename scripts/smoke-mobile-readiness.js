@@ -212,6 +212,8 @@ async function main() {
   r = await request('GET', '/community', { cookie: bob.cookie });
   check('feed shows ⋯ menu with Report/Block for others', r.text.includes(`data-report-url="/api/community/posts/${alicePost.id}/report"`) && r.text.includes('data-block-user="alice"'));
   check('feed renders the report dialog', r.text.includes('id="atmReportDlg"') && r.text.includes('Hate speech or slurs'));
+  check('feed renders the in-page block confirmation dialog', r.text.includes('id="atmBlockDlg"') && r.text.includes('id="atmBlockConfirm"') && r.text.includes('id="atmBlockCancel"') && r.text.includes('aria-labelledby="atmBlockTitle"'));
+  check('block no longer uses window.confirm/alert (iOS WebView can leave them unanswered)', !/window\.confirm\('Block @/.test(r.text) && !r.text.includes("window.alert(res.data.error || 'Could not block"));
   r = await request('GET', '/community', { cookie: alice.cookie });
   check('no Report/Block menu on your own post', !r.text.includes(`data-report-url="/api/community/posts/${alicePost.id}/report"`) && r.text.includes(`data-report-url="/api/community/posts/${carolPost.id}/report"`));
   r = await request('GET', '/community');
