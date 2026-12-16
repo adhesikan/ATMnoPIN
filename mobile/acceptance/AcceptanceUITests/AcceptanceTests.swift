@@ -274,6 +274,43 @@ final class AcceptanceTests: XCTestCase {
 
   // MARK: - the run
 
+  /// Proves the page comes from this run's synthetic server (the branch's
+  /// server.js), not the production site, and has the in-page Block dialog.
+  func assertTestingBranchServer() throws {
+    let origin = jsString("return location.origin;")
+    if origin != base { throw Fail(reason: "page origin \(origin) is not the CI server \(base)") }
+    if !jsBool("return !!document.getElementById('atmBlockDlg') && !!document.getElementById('atmBlockConfirm');") {
+      throw Fail(reason: "page has no in-page Block dialog: not the modified server.js")
+    }
+  }
+
+  /// ⋯ → Block → in-page dialog → Block; posts hidden; Unblock from My ATM; posts back.
+  func blockAndUnblock(shotPrefix: String) throws -> String {
+    try go("/community")
+    try assertTestingBranchServer()
+    if !jsBool("return document.body.innerText.indexOf('@synthetic_shark') >= 0;") { throw Fail(reason: "member's posts not visible before blocking") }
+    try tap("details.cm-menu > summary")
+    usleep(400_000)
+    try tap(".cm-menu-list button[data-block-user]")
+    try waitFor("block dialog", timeout: 8) { jsBool("return document.getElementById('atmBlockDlg').open;") }
+    if app.alerts.firstMatch.exists { throw Fail(reason: "a native alert appeared alongside the in-page dialog") }
+    if !jsString("return document.getElementById('atmBlockName').textContent;").contains("@synthetic_shark") { throw Fail(reason: "dialog does not name the member") }
+    shot("\(shotPrefix)-dialog")
+    let seq = lastSeq()
+    try tap("#atmBlockConfirm")
+    try waitLoad(after: seq, path: "/community")
+    if jsBool("return document.body.innerText.indexOf('Synthetic CI post') >= 0;") { throw Fail(reason: "blocked member's post still shown") }
+    shot("\(shotPrefix)-after-block")
+    try go("/account")
+    let seq2 = lastSeq()
+    try tap("[data-unblock-user]")
+    try waitLoad(after: seq2, path: "/account")
+    try go("/community")
+    if !jsBool("return document.body.innerText.indexOf('Synthetic CI post') >= 0;") { throw Fail(reason: "posts not back after unblock") }
+    _ = try js("return 1;", timeout: 5) // page still answers scripts
+    return "in-page dialog from \(base); blocked; posts hidden; unblocked from My ATM; posts back; page responsive"
+  }
+
   func testAcceptance() throws {
     continueAfterFailure = true
     let isSmall = env["DEVICE_SMALL"] == "1"
@@ -533,30 +570,23 @@ final class AcceptanceTests: XCTestCase {
       return "\"\(msg)\"; open reports \(before["open_reports"] ?? 0) → \(after["open_reports"] ?? 0), moderator email captured"
     }
 
-    scenario("BLOCK-1", "Block a member (native confirm), their posts disappear; unblock from My ATM") {
-      try go("/community")
-      if !jsBool("return document.body.innerText.indexOf('@synthetic_shark') >= 0;") { throw Fail(reason: "member's posts not visible before blocking") }
-      try tap("details.cm-menu > summary")
-      usleep(400_000)
-      try tap(".cm-menu-list button[data-block-user]")
-      let alert = app.alerts.firstMatch
-      if !alert.waitForExistence(timeout: 8) {
-        try? app.debugDescription.write(toFile: (outDir as NSString).appendingPathComponent("\(device)-block-tree.txt"), atomically: true, encoding: .utf8)
-        throw Fail(reason: "no confirmation dialog")
+    scenario("BLOCK-1", "Block a member (in-page confirmation), their posts disappear; unblock from My ATM") {
+      return try blockAndUnblock(shotPrefix: "block")
+    }
+
+    let relaunchRepeats = Int(env["RELAUNCH_BLOCK_REPEAT"] ?? "0") ?? 0
+    if relaunchRepeats > 0 {
+      for round in 1...relaunchRepeats {
+        scenario("RELAUNCH-BLOCK-\(round)", "Relaunch the app, then block via the in-page dialog (round \(round) of \(relaunchRepeats))") {
+          app.terminate()
+          let seq = lastSeq()
+          app.activate()
+          try waitLoad(after: seq, path: "/", timeout: 90)
+          if (authMe()["authenticated"] as? Bool) != true { throw Fail(reason: "signed out after relaunch") }
+          let r = try blockAndUnblock(shotPrefix: "relaunch\(round)")
+          return "relaunched; " + r
+        }
       }
-      shot("block-confirm")
-      let ok = alert.buttons["OK"].exists ? alert.buttons["OK"] : alert.buttons.element(boundBy: alert.buttons.count - 1)
-      ok.tap()
-      usleep(1_500_000)
-      try go("/community")
-      if jsBool("return document.body.innerText.indexOf('Synthetic CI post') >= 0;") { throw Fail(reason: "blocked member's post still shown") }
-      shot("fish-tank-after-block")
-      try go("/account")
-      try tap("[data-unblock-user]")
-      try waitFor("unblocked") { !jsBool("return !!document.querySelector('[data-unblock-user]');") || jsString("return document.body.innerText;").contains("Unblocked") }
-      try go("/community")
-      if !jsBool("return document.body.innerText.indexOf('Synthetic CI post') >= 0;") { throw Fail(reason: "posts not back after unblock") }
-      return "blocked via native confirm; posts hidden; unblocked from My ATM; posts back"
     }
 
     scenario("EXTERNAL-1", "External links open in Safari, outside the app") {

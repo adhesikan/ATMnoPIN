@@ -32,6 +32,10 @@ on:
         description: "Devices to run: large,small"
         type: string
         default: "large,small"
+      relaunch_block_repeat:
+        description: "Extra relaunch-then-block rounds (0 = standard 24-scenario suite)"
+        type: string
+        default: "0"
   push:
     branches: [ci/ios-acceptance]
 
@@ -52,7 +56,9 @@ jobs:
   ios-acceptance:
     name: iOS simulator acceptance (2 iPhones)
     runs-on: ${{ inputs.ios_runner || 'xcode-27' }}
-    timeout-minutes: 75
+    # Cost caps (macOS larger runner, billed per minute): a targeted run (scenario
+    # subset) stops at 25 minutes, a full run at 50 (a passing full run takes ~30).
+    timeout-minutes: ${{ inputs.only != '' && inputs.only != null && 25 || 50 }}
     steps:
       - name: Record start time
         run: echo "JOB_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
@@ -130,6 +136,7 @@ jobs:
         env:
           ACCEPTANCE_ONLY: ${{ inputs.only || '' }}
           ACCEPTANCE_DEVICES: ${{ inputs.devices || 'large,small' }}
+          RELAUNCH_BLOCK_REPEAT: ${{ inputs.relaunch_block_repeat || '0' }}
         run: OUT="$RUNNER_TEMP/acceptance" bash "$APP_DIR/scripts/ci-ios-acceptance.sh"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

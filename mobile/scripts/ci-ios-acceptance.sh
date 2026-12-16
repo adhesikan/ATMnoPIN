@@ -12,6 +12,9 @@ OUT="${OUT:?}"
 APP_DIR="${APP_DIR:-mobile}"
 DEMO_SECONDS="${DEMO_SECONDS:-150}"
 mkdir -p "$OUT"
+# What is under test: the app loads https://localhost:3443, served on this runner
+# by this checkout's server.js (never atmwithnopin.com).
+echo "server.js under test: commit $(git rev-parse --short HEAD), sha256 $(shasum -a 256 server.js | cut -c1-12), in-page Block dialog: $(grep -c 'id="atmBlockDlg"' server.js)"
 ROOT="$(pwd)"
 
 # ── pick devices across every installed iOS runtime (newest first) ──
@@ -72,7 +75,7 @@ run_device() { # label runtime-id devicetype-id name small(0/1) record(0/1)
     sleep 2
   fi
   local started=$(date +%s)
-  TEST_RUNNER_SHOT_DIR="$OUT" TEST_RUNNER_DEVICE_LABEL="$label" TEST_RUNNER_DEVICE_SMALL="$small" TEST_RUNNER_CI_BASE="https://localhost:3443" TEST_RUNNER_ONLY="${ACCEPTANCE_ONLY:-}" \
+  TEST_RUNNER_SHOT_DIR="$OUT" TEST_RUNNER_DEVICE_LABEL="$label" TEST_RUNNER_DEVICE_SMALL="$small" TEST_RUNNER_CI_BASE="https://localhost:3443" TEST_RUNNER_ONLY="${ACCEPTANCE_ONLY:-}" TEST_RUNNER_RELAUNCH_BLOCK_REPEAT="${RELAUNCH_BLOCK_REPEAT:-0}" \
     xcodebuild test-without-building -xctestrun "$xctestrun" -destination "id=$udid" \
     -resultBundlePath "$OUT/$label.xcresult" > "$OUT/$label-xcodebuild.log" 2>&1
   local rc=$?
