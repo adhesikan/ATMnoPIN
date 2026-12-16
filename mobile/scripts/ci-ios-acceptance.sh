@@ -85,6 +85,7 @@ run_device() { # label runtime-id devicetype-id name small(0/1) record(0/1)
     xcrun xcresulttool export attachments --path "$OUT/$label.xcresult" --output-path "$OUT/$label" >/dev/null 2>&1 || true
   fi
   xcrun simctl spawn "$udid" log show --last 20m --style compact --predicate 'process == "App"' 2>/dev/null | tail -400 > "$OUT/$label-app.log" || true
+  xcrun simctl spawn "$udid" log show --last 60m --style compact --predicate 'process == "App" AND eventMessage CONTAINS "[ATMPresent]"' 2>/dev/null > "$OUT/$label-present.log" || true
   kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
   xcrun simctl shutdown "$udid" || true
   xcrun simctl delete "$udid" || true
