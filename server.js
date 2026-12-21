@@ -254,6 +254,15 @@ async function initializeDatabase() {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS report_guard (
+        scope TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        reporter_key TEXT NOT NULL,
+        bucket TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (scope, target_id, reporter_key, bucket)
+      );
+      CREATE INDEX IF NOT EXISTS idx_report_guard_reporter ON report_guard (scope, reporter_key, created_at);
       CREATE TABLE IF NOT EXISTS user_blocks (
         blocker_user_id TEXT NOT NULL,
         blocked_user_id TEXT NOT NULL,
@@ -482,6 +491,15 @@ async function initializeDatabase() {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS report_guard (
+        scope TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        reporter_key TEXT NOT NULL,
+        bucket TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (scope, target_id, reporter_key, bucket)
+      );
+      CREATE INDEX IF NOT EXISTS idx_report_guard_reporter ON report_guard (scope, reporter_key, created_at);
       CREATE TABLE IF NOT EXISTS user_blocks (
         blocker_user_id TEXT NOT NULL,
         blocked_user_id TEXT NOT NULL,
@@ -931,10 +949,69 @@ async function getCurrentUser(req) {
   }
 }
 
-function getAuthClientIp(req) {
-  const raw = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
-  return raw.replace(/^::ffff:/, '');
+// ── Client IP for rate limits and abuse controls ───────────────────────────
+// Client-supplied forwarding headers are never trusted by default:
+//   CLIENT_IP_SOURCE=x-real-ip        the header Railway's edge sets for the client
+//                                     (the default when running on Railway)
+//   CLIENT_IP_SOURCE=x-forwarded-for  the RIGHT-MOST entry only, i.e. the address
+//                                     appended by a single trusted proxy (a client
+//                                     can prepend entries but not change the last)
+//   CLIENT_IP_SOURCE=socket           the TCP peer (the default elsewhere)
+// The first X-Forwarded-For entry (client-controlled) is never used.
+function clientIpSource() {
+  const v = String(process.env.CLIENT_IP_SOURCE || '').trim().toLowerCase();
+  if (v === 'x-real-ip' || v === 'x-forwarded-for' || v === 'socket') return v;
+  return (process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID || process.env.RAILWAY_SERVICE_ID) ? 'x-real-ip' : 'socket';
 }
+
+function getClientIp(req) {
+  const source = clientIpSource();
+  let ip = '';
+  if (source === 'x-real-ip') ip = String(req.headers['x-real-ip'] || '').trim();
+  else if (source === 'x-forwarded-for') {
+    const parts = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+    ip = parts.length ? parts[parts.length - 1] : '';
+  }
+  if (!ip || ip.length > 64 || /[^0-9a-fA-F:.%]/.test(ip)) ip = req.socket?.remoteAddress || 'unknown';
+  return String(ip).replace(/^::ffff:/, '');
+}
+
+function getAuthClientIp(req) {
+  return getClientIp(req);
+}
+
+// ── Anonymous reporter identifiers (keyed HMAC) ─────────────────────────────
+// Reports store HMAC-SHA256(REPORTER_HMAC_KEY, kind:value), never the raw IP.
+// The key lives only in the environment (32+ characters). Without it, a random
+// per-process key is used: duplicate detection and limits for anonymous
+// reports then reset on restart and differ between instances.
+let ephemeralReporterKey = null;
+function reporterHmacKey() {
+  const k = String(process.env.REPORTER_HMAC_KEY || '');
+  if (k.length >= 32) return k;
+  if (!ephemeralReporterKey) {
+    ephemeralReporterKey = crypto.randomBytes(32).toString('hex');
+    console.warn('[reports] REPORTER_HMAC_KEY is not set (32+ characters): using a per-process key for anonymous reporter ids.');
+  }
+  return ephemeralReporterKey;
+}
+
+function reporterKey(kind, value) {
+  return crypto.createHmac('sha256', reporterHmacKey()).update(`${kind}:${value}`).digest('hex').slice(0, 32);
+}
+
+// Report rate limits per hour, configurable; counted in the database so they
+// hold across instances and restarts. Concurrent requests from one reporter
+// can exceed a limit by at most the number in flight.
+function envPositiveInt(name, fallback, max = 10000) {
+  const n = parseInt(String(process.env[name] || ''), 10);
+  return Number.isFinite(n) && n > 0 && n <= max ? n : fallback;
+}
+const reportLimitPerHour = {
+  rail: () => envPositiveInt('RAIL_REPORT_LIMIT_PER_HOUR', 20),
+  ai: () => envPositiveInt('AI_REPORT_LIMIT_PER_HOUR', 20),
+  community: () => envPositiveInt('COMMUNITY_REPORT_LIMIT_PER_HOUR', 20),
+};
 
 // In-memory sliding-window limiter (single Node process). Keys are
 // '<scope>:<value>'; swap these three helpers for Redis/DB if we scale out.
@@ -948,10 +1025,8 @@ const AUTH_RATE_LIMITS = {
   community_post_user: { limit: 10, windowMs: 60 * 60 * 1000 }, // successful Community posts
   community_reply_user: { limit: 30, windowMs: 60 * 60 * 1000 }, // successful Community replies
   community_like_user: { limit: 120, windowMs: 60 * 60 * 1000 }, // like/unlike toggles
-  community_report_user: { limit: 20, windowMs: 60 * 60 * 1000 }, // content reports filed
   community_block_user: { limit: 60, windowMs: 60 * 60 * 1000 }, // block/unblock changes
   account_delete_ip: { limit: 10, windowMs: 60 * 60 * 1000 }, // account deletion attempts
-  ai_report_ip: { limit: 20, windowMs: 60 * 60 * 1000 }, // AI-output reports per client IP
   admin_login_ip: { limit: 10, windowMs: 15 * 60 * 1000 }, // failed /admin logins per client IP
   admin_login_global: { limit: 50, windowMs: 60 * 60 * 1000 }, // failed /admin logins across all clients
   review_pass_email: { limit: 10, windowMs: 60 * 60 * 1000 }, // failed review-pass sign-ins per review account
@@ -1693,7 +1768,7 @@ function aiConsentGiven(body) {
 }
 const AI_CONSENT_REQUIRED_ERROR = 'Please tick the box to agree to send this to OpenAI before using AI.';
 function logAIConsent(req, { emailAddress = '', pageUrl = '', sourceFeature = '' } = {}) {
-  const ip = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || '';
+  const ip = getClientIp(req);
   logConsent([{ accepted: true, consentType: 'ai_openai_sharing', consentVersion: AI_CONSENT_VERSION }], {
     ipAddress: ip.replace(/^::ffff:/, ''), emailAddress, userAgent: String(req.headers['user-agent'] || '').slice(0, 300), pageUrl, sourceFeature,
   }).catch(() => console.error('[ai] consent log failed'));
@@ -1736,14 +1811,43 @@ const AI_REPORT_SCRIPT = `<script>
 
 async function createAIOutputReport({ reporterId, feature, content, details = '' }) {
   if (!Object.prototype.hasOwnProperty.call(AI_REPORT_FEATURES, feature)) throw identityError('REPORT_INVALID_TARGET', 'That cannot be reported.');
+  // The same AI text reported again by the same reporter is a duplicate
+  // (unique index on reporter + target); other reporters add to the same item.
+  const targetId = 'ai-' + crypto.createHash('sha256').update(`${feature}\n${String(content)}`).digest('hex').slice(0, 32);
   const payload = JSON.stringify({ feature, excerpt: String(content).slice(0, 4000), note: String(details || '').slice(0, CONTENT_REPORT_DETAILS_MAX) });
-  const id = crypto.randomUUID();
-  await identityRun(...communitySql(
-    'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-  ), [id, String(reporterId), 'ai_output', id, null, 'ai_output', payload, 'open', new Date().toISOString()]);
-  scheduleModeratorNotification({ targetType: 'ai_output', targetId: id, category: `AI-generated content (${AI_REPORT_FEATURES[feature]})` });
-  return { created: true, id };
+  const category = `AI-generated content (${AI_REPORT_FEATURES[feature]})`;
+  const now = new Date().toISOString();
+  try {
+    await identityRun(...communitySql(
+      'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO content_reports (id, reporter_user_id, target_type, target_id, target_user_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ), [crypto.randomUUID(), String(reporterId), 'ai_output', targetId, null, 'ai_output', payload, 'open', now]);
+  } catch (err) {
+    if (!isUniqueViolation(err)) throw err;
+    const reopenSql = "UPDATE content_reports SET status = 'open', details = ?, created_at = ?, resolved_at = NULL, resolution = NULL WHERE reporter_user_id = ? AND target_type = 'ai_output' AND target_id = ? AND status <> 'open'";
+    const reopened = await identityRun(...communitySql(reopenSql, reopenSql), [payload, now, String(reporterId), targetId]);
+    if (!reopened) return { created: false, id: targetId };
+    scheduleModeratorNotification({ targetType: 'ai_output', targetId, category });
+    return { created: true, reopened: true, id: targetId };
+  }
+  scheduleModeratorNotification({ targetType: 'ai_output', targetId, category });
+  return { created: true, id: targetId };
+}
+
+// Reports created by one reporter in the last hour (database-wide, so the
+// limit holds across instances). Duplicates create no row and do not count.
+async function countRecentContentReports(reporterId, targetTypes) {
+  const since = new Date(Date.now() - 3600 * 1000).toISOString();
+  const marks = targetTypes.map(() => '?').join(', ');
+  const sql = `SELECT COUNT(*) AS n FROM content_reports WHERE reporter_user_id = ? AND target_type IN (${marks}) AND created_at >= ?`;
+  const row = await identityGet(...communitySql(sql, sql), [String(reporterId), ...targetTypes, since]);
+  return Number((row && row.n) || 0);
+}
+
+function reportBodyError(status) {
+  if (status === 413) return 'Report is too large.';
+  if (status === 415) return 'Send the report as JSON.';
+  return 'Invalid request.';
 }
 
 const CONTENT_REPORT_REASONS = {
@@ -1927,7 +2031,6 @@ const REPORT_ITEM_LABELS = {
   ai_output: 'AI-generated result',
   rail_post: 'Rail post',
 };
-const moderatorEmailSentAt = [];
 const pendingModeratorNotifications = new Set();
 let moderatorNotConfiguredLogged = false;
 
@@ -1970,8 +2073,9 @@ async function getModerationSummary() {
       configured: moderatorNotificationsConfigured(),
       recipients: moderatorRecipients().length,
       sent_24h: byStatus.sent || 0,
-      failed_24h: byStatus.failed || 0,
+      failed_24h: (byStatus.failed_final || 0) + (byStatus.failed || 0),
       throttled_24h: byStatus.throttled || 0,
+      retrying: (byStatus.retry || 0) + (byStatus.sending || 0),
     },
   };
 }
@@ -2016,6 +2120,71 @@ function buildModeratorEmail({ targetType, category, submittedAt, summary }) {
   return { subject, text, html };
 }
 
+// Delivery is at-least-once, not exactly-once: an attempt that the provider
+// accepted but that timed out here, or a stale 'sending' row, is retried and
+// may produce a duplicate email. Statuses:
+//   sending      one worker owns the row (claimed by INSERT or compare-and-set)
+//   sent         delivered; released when the item's reports are resolved
+//   retry        failed, retried by the sweep after a backoff
+//   throttled    hourly cap reached; the sweep sends it when there is room
+//   failed_final gave up (MODERATOR_EMAIL_MAX_ATTEMPTS, or throttled > 24 h);
+//                a new report of the item claims it again
+// Claims are compare-and-set on (status, updated_at), so concurrent requests
+// and several instances never work the same row at once.
+const MODERATOR_EMAIL_MAX_ATTEMPTS = 4;
+const MODERATOR_SENDING_STALE_MS = 10 * 60 * 1000;
+const MODERATOR_THROTTLE_GIVE_UP_MS = 24 * 3600 * 1000;
+const MODERATOR_FINAL_STATUSES = ['failed_final', 'failed']; // 'failed': rows written before the retry sweep
+
+function moderatorRetryBaseMs() {
+  const n = Number(process.env.MODERATOR_EMAIL_RETRY_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 60000;
+}
+
+// Wait before retry n (n = attempts made so far, 1-based): base, 4x, 16x.
+function moderatorRetryDelayMs(attempts) {
+  return moderatorRetryBaseMs() * Math.pow(4, Math.max(0, attempts - 1));
+}
+
+async function moderatorEmailsSentLastHour() {
+  const sql = "SELECT COUNT(*) AS n FROM moderator_notifications WHERE status = 'sent' AND updated_at >= ?";
+  const row = await identityGet(...communitySql(sql, sql), [new Date(Date.now() - 3600 * 1000).toISOString()]);
+  return Number((row && row.n) || 0);
+}
+
+// Compare-and-set: take the row only if nobody changed it since it was read.
+async function claimModeratorNotification(row, nowIso) {
+  const sql = "UPDATE moderator_notifications SET status = 'sending', updated_at = ? WHERE dedupe_key = ? AND status = ? AND updated_at = ?";
+  return !!(await identityRun(...communitySql(sql, sql), [nowIso, row.dedupe_key, row.status, row.updated_at]));
+}
+
+// One delivery attempt for a row this worker has claimed ('sending').
+async function deliverModeratorNotification({ key, targetType, category, submittedAt, attemptsBefore }) {
+  const mark = (status, attempts, lastError) => {
+    const sql = "UPDATE moderator_notifications SET status = ?, attempts = ?, last_error = ?, updated_at = ? WHERE dedupe_key = ? AND status = 'sending'";
+    return identityRun(...communitySql(sql, sql), [status, attempts, lastError, new Date().toISOString(), key]);
+  };
+  if (await moderatorEmailsSentLastHour() >= MODERATOR_EMAIL_HOURLY_MAX) {
+    await mark('throttled', attemptsBefore, 'hourly email limit reached');
+    return { sent: false, reason: 'throttled' };
+  }
+  let summary;
+  try { summary = await getModerationSummary(); } catch { summary = { open_reports: '?', open_items: '?', rail_reports_7d: '?' }; } // the count is optional; the alert is not
+  const { subject, text, html } = buildModeratorEmail({ targetType, category, submittedAt, summary });
+  const attempts = attemptsBefore + 1;
+  try {
+    await sendModeratorEmail(moderatorRecipients(), subject, text, html);
+    await mark('sent', attempts, null);
+    return { sent: true };
+  } catch (err) {
+    const msg = String((err && err.message) || 'error').slice(0, 200);
+    const final = attempts >= MODERATOR_EMAIL_MAX_ATTEMPTS;
+    await mark(final ? 'failed_final' : 'retry', attempts, msg);
+    console.error(`[moderation] report email failed (attempt ${attempts}/${MODERATOR_EMAIL_MAX_ATTEMPTS}${final ? ', giving up' : ', will retry'}):`, msg);
+    return { sent: false, reason: final ? 'failed' : 'retry' };
+  }
+}
+
 async function notifyModeratorsOfReport({ targetType, targetId, category }) {
   if (!moderatorNotificationsConfigured()) {
     if (!moderatorNotConfiguredLogged) { console.warn('[moderation] report emails off: set RESEND_API_KEY, AUTH_EMAIL_FROM and MODERATOR_EMAIL (or ADMIN_EMAIL)'); moderatorNotConfiguredLogged = true; }
@@ -2025,32 +2194,68 @@ async function notifyModeratorsOfReport({ targetType, targetId, category }) {
   const key = moderatorDedupeKey(targetType, targetId, submittedAt);
   const nowIso = submittedAt.toISOString();
   const claimSql = 'INSERT INTO moderator_notifications (dedupe_key, target_type, status, attempts, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT (dedupe_key) DO NOTHING';
-  const claimed = await identityRun(...communitySql(claimSql, claimSql), [key, targetType, 'sending', nowIso, nowIso]);
-  if (!claimed) return { sent: false, reason: 'duplicate' };
-  const mark = (status, attempts, lastError) => {
-    const sql = 'UPDATE moderator_notifications SET status = ?, attempts = ?, last_error = ?, updated_at = ? WHERE dedupe_key = ?';
-    return identityRun(...communitySql(sql, sql), [status, attempts, lastError, new Date().toISOString(), key]);
-  };
-  const hourAgo = Date.now() - 3600 * 1000;
-  while (moderatorEmailSentAt.length && moderatorEmailSentAt[0] < hourAgo) moderatorEmailSentAt.shift();
-  if (moderatorEmailSentAt.length >= MODERATOR_EMAIL_HOURLY_MAX) { await mark('throttled', 0, 'hourly email limit reached'); return { sent: false, reason: 'throttled' }; }
-  moderatorEmailSentAt.push(Date.now());
-  let summary;
-  try { summary = await getModerationSummary(); } catch { summary = { open_reports: '?', open_items: '?', rail_reports_7d: '?' }; } // the count is optional; the alert is not
-  const { subject, text, html } = buildModeratorEmail({ targetType, category, submittedAt, summary });
-  const retryMs = Number(process.env.MODERATOR_EMAIL_RETRY_MS || 60000);
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      await sendModeratorEmail(moderatorRecipients(), subject, text, html);
-      await mark('sent', attempt, null);
-      return { sent: true };
-    } catch (err) {
-      const msg = String((err && err.message) || 'error').slice(0, 200);
-      if (attempt === 2) { await mark('failed', attempt, msg); console.error('[moderation] report email failed:', msg); return { sent: false, reason: 'failed' }; }
-      await new Promise((r) => { const t = setTimeout(r, retryMs); if (t.unref) t.unref(); });
-    }
+  let claimed = await identityRun(...communitySql(claimSql, claimSql), [key, targetType, 'sending', nowIso, nowIso]);
+  if (!claimed) {
+    // A previous alert for this item gave up: a new report must not stay silent.
+    const reSql = `UPDATE moderator_notifications SET status = 'sending', attempts = 0, last_error = NULL, created_at = ?, updated_at = ? WHERE dedupe_key = ? AND status IN ('failed_final', 'failed')`;
+    claimed = await identityRun(...communitySql(reSql, reSql), [nowIso, nowIso, key]);
   }
-  return { sent: false };
+  if (!claimed) return { sent: false, reason: 'duplicate' };
+  return deliverModeratorNotification({ key, targetType, category, submittedAt, attemptsBefore: 0 });
+}
+
+// Retries due alerts, sends throttled ones when the hourly cap allows, and
+// recovers rows left in 'sending' by a crashed worker. Runs every minute
+// (startModeratorNotificationSweep) on every instance; claims keep it safe.
+// Retried emails name a generic category (the original is not stored).
+let moderatorSweepRunning = false;
+async function runModeratorNotificationSweep() {
+  if (moderatorSweepRunning || !moderatorNotificationsConfigured()) return { processed: 0 };
+  moderatorSweepRunning = true;
+  let processed = 0;
+  try {
+    const now = Date.now();
+    const sql = `SELECT dedupe_key, target_type, status, attempts, created_at, updated_at FROM moderator_notifications
+      WHERE status IN ('retry', 'throttled') OR (status = 'sending' AND updated_at < ?) ORDER BY updated_at LIMIT 25`;
+    const rows = await identityAll(...communitySql(sql, sql), [new Date(now - MODERATOR_SENDING_STALE_MS).toISOString()]);
+    for (const row of rows) {
+      const attempts = Number(row.attempts) || 0;
+      const updated = Date.parse(row.updated_at) || 0;
+      if (row.status === 'throttled' && now - (Date.parse(row.created_at) || 0) > MODERATOR_THROTTLE_GIVE_UP_MS) {
+        const gSql = "UPDATE moderator_notifications SET status = 'failed_final', last_error = ?, updated_at = ? WHERE dedupe_key = ? AND status = 'throttled' AND updated_at = ?";
+        await identityRun(...communitySql(gSql, gSql), ['throttled for over 24 hours', new Date().toISOString(), row.dedupe_key, row.updated_at]);
+        continue;
+      }
+      if (row.status === 'retry' && now < updated + moderatorRetryDelayMs(attempts)) continue;
+      if (row.status === 'sending' && attempts >= MODERATOR_EMAIL_MAX_ATTEMPTS) {
+        const fSql = "UPDATE moderator_notifications SET status = 'failed_final', last_error = ?, updated_at = ? WHERE dedupe_key = ? AND status = 'sending' AND updated_at = ?";
+        await identityRun(...communitySql(fSql, fSql), ['delivery did not finish', new Date().toISOString(), row.dedupe_key, row.updated_at]);
+        continue;
+      }
+      if (row.status === 'throttled' && await moderatorEmailsSentLastHour() >= MODERATOR_EMAIL_HOURLY_MAX) break;
+      if (!(await claimModeratorNotification(row, new Date().toISOString()))) continue; // another worker has it
+      processed++;
+      await deliverModeratorNotification({
+        key: row.dedupe_key,
+        targetType: row.target_type,
+        category: 'Report awaiting review (delayed alert)',
+        submittedAt: new Date(row.created_at),
+        attemptsBefore: row.status === 'sending' ? attempts + 1 : attempts, // a stale 'sending' attempt counts as made
+      });
+    }
+  } catch (err) {
+    console.error('[moderation] notification sweep failed:', err && err.code ? err.code : 'error');
+  } finally {
+    moderatorSweepRunning = false;
+  }
+  return { processed };
+}
+
+let moderatorSweepTimer = null;
+function startModeratorNotificationSweep(intervalMs = 60000) {
+  if (moderatorSweepTimer) return;
+  moderatorSweepTimer = setInterval(() => { runModeratorNotificationSweep(); }, intervalMs);
+  if (moderatorSweepTimer.unref) moderatorSweepTimer.unref();
 }
 
 function scheduleModeratorNotification(report) {
@@ -5990,7 +6195,7 @@ function logPageVisit(req, pathname) {
   if (isNativeAppRequest(req)) return; // the apps collect no visitor analytics
   (async () => {
     try {
-      const rawIp = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
+      const rawIp = getClientIp(req);
       const ip = rawIp.replace(/^::ffff:/, ''); // unwrap IPv4-mapped IPv6
       const ua = req.headers['user-agent'] || '';
       const referrer = req.headers['referer'] || 'direct';
@@ -7772,8 +7977,9 @@ function renderAdminPage(submissions = []) {
             var a = d.email_alerts || {};
             var mail = a.configured ? 'Email alerts on (' + a.recipients + ' recipient' + (a.recipients === 1 ? '' : 's') + '), sent in 24 h: ' + (a.sent_24h || 0)
               : 'Email alerts off: set MODERATOR_EMAIL (or ADMIN_EMAIL), RESEND_API_KEY and AUTH_EMAIL_FROM.';
-            if (a.failed_24h) mail += ' · FAILED in 24 h: ' + a.failed_24h;
-            if (a.throttled_24h) mail += ' · not sent (hourly limit) in 24 h: ' + a.throttled_24h;
+            if (a.failed_24h) mail += ' · UNDELIVERED (gave up) in 24 h: ' + a.failed_24h;
+            if (a.retrying) mail += ' · retrying: ' + a.retrying;
+            if (a.throttled_24h) mail += ' · waiting (hourly limit): ' + a.throttled_24h;
             box.appendChild(el('p', mail, 'margin:.3rem 0 0;font-size:.8em;color:' + (a.failed_24h ? 'var(--gold)' : 'var(--gray)') + ';'));
             box.style.display = '';
           }).catch(function () {});
@@ -9691,19 +9897,54 @@ async function likeRailPost(postId, likerIp) {
   return { liked: false, likeCount: 0 };
 }
 
-async function reportRailPost(postId, reportType, description, reporterIp) {
+// Anonymous Rail reporting. The reporter is identified only by a keyed HMAC
+// (account id when signed in, otherwise the trusted client IP): raw IPs are
+// never stored. report_guard gives concurrency-safe duplicate detection (one
+// report per reporter, post and UTC day, by primary key) and a database-wide
+// hourly count for the rate limit.
+let reportGuardPurgedAt = 0;
+async function purgeOldReportGuards() {
+  if (Date.now() - reportGuardPurgedAt < 10 * 60 * 1000) return;
+  reportGuardPurgedAt = Date.now();
+  const cutoff = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString();
+  const sql = 'DELETE FROM report_guard WHERE created_at < ?';
+  await identityRun(...communitySql(sql, sql), [cutoff]).catch(() => {});
+}
+
+async function isApprovedRailPost(postId) {
+  const sql = "SELECT 1 AS hit FROM rail_posts WHERE id = ? AND status = 'approved'";
+  return !!(await identityGet(...communitySql(sql, sql), [String(postId)]));
+}
+
+// Returns { status: 'created' | 'duplicate' | 'not_found' | 'rate_limited' }.
+async function reportRailPost({ postId, reportType, details = '', reporterKey: rKey }) {
+  if (!Object.prototype.hasOwnProperty.call(RAIL_REPORT_TYPES, reportType)) throw identityError('REPORT_INVALID_REASON', 'Pick a reason for your report.');
+  postId = String(postId);
+  if (!(await isApprovedRailPost(postId))) return { status: 'not_found' };
+  const now = new Date();
+  const bucket = now.toISOString().slice(0, 10);
+  const seenSql = "SELECT 1 AS hit FROM report_guard WHERE scope = 'rail' AND target_id = ? AND reporter_key = ? AND bucket = ?";
+  if (await identityGet(...communitySql(seenSql, seenSql), [postId, rKey, bucket])) return { status: 'duplicate' };
+  const countSql = "SELECT COUNT(*) AS n FROM report_guard WHERE scope = 'rail' AND reporter_key = ? AND created_at >= ?";
+  const recent = await identityGet(...communitySql(countSql, countSql), [rKey, new Date(now.getTime() - 3600 * 1000).toISOString()]);
+  if (Number((recent && recent.n) || 0) >= reportLimitPerHour.rail()) return { status: 'rate_limited' };
+  const guardSql = "INSERT INTO report_guard (scope, target_id, reporter_key, bucket, created_at) VALUES ('rail', ?, ?, ?, ?) ON CONFLICT (scope, target_id, reporter_key, bucket) DO NOTHING";
+  const claimed = await identityRun(...communitySql(guardSql, guardSql), [postId, rKey, bucket, now.toISOString()]);
+  if (!claimed) return { status: 'duplicate' }; // a concurrent request won
   const id = crypto.randomUUID();
-  const now = new Date().toISOString();
-  const data = JSON.stringify({ id, postId, reportType, description: String(description||'').slice(0,500), reporterIp, status: 'pending', createdAt: now });
-  if (pgPool) {
-    await pgPool.query(`INSERT INTO rail_reports (id,post_id,status,created_at,data) VALUES ($1,$2,'pending',$3,$4)`, [id, postId, now, data]);
-  } else if (sqliteDb) {
-    sqliteDb.prepare(`INSERT INTO rail_reports (id,post_id,status,created_at,data) VALUES (?,?,'pending',?,?)`).run(id, postId, now, data);
+  const createdAt = now.toISOString();
+  const data = JSON.stringify({ id, postId, reportType, description: String(details || '').slice(0, CONTENT_REPORT_DETAILS_MAX), reporterKey: rKey, status: 'pending', createdAt });
+  try {
+    const sql = "INSERT INTO rail_reports (id, post_id, status, created_at, data) VALUES (?, ?, 'pending', ?, ?)";
+    await identityRun(...communitySql(sql, sql), [id, postId, createdAt, data]);
+  } catch (err) {
+    const undo = "DELETE FROM report_guard WHERE scope = 'rail' AND target_id = ? AND reporter_key = ? AND bucket = ?";
+    await identityRun(...communitySql(undo, undo), [postId, rKey, bucket]).catch(() => {});
+    throw err;
   }
-  // Rail reports are anonymous: only email for posts that exist, so made-up ids can't use up the hourly email cap.
-  const railPostSql = 'SELECT 1 AS hit FROM rail_posts WHERE id = ?';
-  const exists = await identityGet(...communitySql(railPostSql, railPostSql), [String(postId)]).catch(() => null);
-  if (exists) scheduleModeratorNotification({ targetType: 'rail_post', targetId: String(postId).slice(0, 100), category: RAIL_REPORT_TYPES[reportType] || 'Other' });
+  purgeOldReportGuards();
+  scheduleModeratorNotification({ targetType: 'rail_post', targetId: postId.slice(0, 100), category: RAIL_REPORT_TYPES[reportType] });
+  return { status: 'created' };
 }
 
 async function loadConsentLog({ limit = 100, offset = 0 } = {}) {
@@ -13358,13 +13599,13 @@ async function handleAuthRoutes(req, res, pathname) {
 const COMMUNITY_BODY_LIMIT_BYTES = 8 * 1024;
 
 // JSON-only body reader with a hard size cap. Resolves { body } or { status }.
-function readCommunityJsonBody(req) {
+function readCommunityJsonBody(req, { typeStatus = 400 } = {}) {
   return new Promise((resolve) => {
     let done = false;
     let size = 0;
     let chunks = [];
     const finish = (v) => { if (!done) { done = true; resolve(v); } };
-    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) { req.resume(); finish({ status: 400 }); return; }
+    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) { req.resume(); finish({ status: typeStatus }); return; }
     if (Number(req.headers['content-length']) > COMMUNITY_BODY_LIMIT_BYTES) { req.resume(); finish({ status: 413 }); return; }
     req.on('data', (chunk) => {
       if (done) return;
@@ -14014,9 +14255,8 @@ async function handleCommunityRoutes(req, res, pathname) {
   // ── Reports + blocks (UGC safety). Same writer gate as posting. ──
   // Report an AI-generated draft (signed in or not: setup links and The Rail are anonymous).
   if (pathname === '/api/ai/report' && method === 'POST') {
-    const ip = getAuthClientIp(req);
-    const parsedBody = await readCommunityJsonBody(req);
-    if (!parsedBody.body) { sendAuthJson(res, parsedBody.status, { error: parsedBody.status === 413 ? 'Report is too large.' : 'Invalid request.' }); return true; }
+    const parsedBody = await readCommunityJsonBody(req, { typeStatus: 415 });
+    if (!parsedBody.body) { sendAuthJson(res, parsedBody.status, { error: reportBodyError(parsedBody.status) }); return true; }
     const b = parsedBody.body;
     const feature = typeof b.feature === 'string' ? b.feature : '';
     if (!Object.prototype.hasOwnProperty.call(AI_REPORT_FEATURES, feature)) { sendAuthJson(res, 400, { error: 'That cannot be reported.' }); return true; }
@@ -14024,15 +14264,16 @@ async function handleCommunityRoutes(req, res, pathname) {
     if (!content) { sendAuthJson(res, 400, { error: 'There is no AI result to report.' }); return true; }
     const details = cleanProfileText(b.details);
     if (details.length > CONTENT_REPORT_DETAILS_MAX) { sendAuthJson(res, 400, { error: `Keep details to ${CONTENT_REPORT_DETAILS_MAX} characters or fewer.` }); return true; }
-    if (!authRateAllowed('ai_report_ip', ip)) { sendAuthJson(res, 429, { error: "You've sent a lot of reports. Try again later." }); return true; }
-    const hit = authRateRecord('ai_report_ip', ip);
     try {
+      // Signed-in reporters are limited per account (not per shared IP).
       const viewer = await getCurrentUser(req);
-      const reporterId = viewer ? viewer.id : `anon:${crypto.createHash('sha256').update(`ai-report:${ip}`).digest('hex').slice(0, 24)}`;
-      await createAIOutputReport({ reporterId, feature, content, details });
-      sendAuthJson(res, 200, { ok: true, message: 'Thanks. Our moderators review reports within 24 hours.' });
+      const reporterId = viewer ? viewer.id : `anon:${reporterKey('ip', getClientIp(req))}`;
+      if (await countRecentContentReports(reporterId, ['ai_output']) >= reportLimitPerHour.ai()) {
+        sendAuthJson(res, 429, { error: "You've sent a lot of reports. Try again later." }); return true;
+      }
+      const result = await createAIOutputReport({ reporterId, feature, content, details });
+      sendAuthJson(res, 200, { ok: true, already_reported: !result.created, message: 'Thanks. Our moderators review reports within 24 hours.' });
     } catch (err) {
-      authRateRelease('ai_report_ip', ip, hit);
       communityServerError(res, 'ai-report', err);
     }
     return true;
@@ -14048,15 +14289,14 @@ async function handleCommunityRoutes(req, res, pathname) {
     if (!Object.prototype.hasOwnProperty.call(CONTENT_REPORT_REASONS, reason)) { sendAuthJson(res, 400, { error: 'Pick a reason for your report.' }); return true; }
     const details = cleanProfileText(parsedBody.body.details);
     if (details.length > CONTENT_REPORT_DETAILS_MAX) { sendAuthJson(res, 400, { error: `Keep details to ${CONTENT_REPORT_DETAILS_MAX} characters or fewer.` }); return true; }
-    if (!authRateAllowed('community_report_user', user.id)) { sendAuthJson(res, 429, { error: "You've sent a lot of reports. Try again later." }); return true; }
-    const hit = authRateRecord('community_report_user', user.id);
     const targetType = { posts: 'community_post', replies: 'community_reply', profiles: 'player_profile' }[reportMatch[1]];
     try {
+      if (await countRecentContentReports(user.id, CONTENT_REPORT_TARGETS) >= reportLimitPerHour.community()) {
+        sendAuthJson(res, 429, { error: "You've sent a lot of reports. Try again later." }); return true;
+      }
       const result = await createContentReport({ reporterId: user.id, targetType, targetId: reportMatch[2], reason, details });
-      if (!result.created) authRateRelease('community_report_user', user.id, hit);
       sendAuthJson(res, 200, { ok: true, already_reported: !result.created, message: 'Thanks. Our moderators review reports within 24 hours.' });
     } catch (err) {
-      authRateRelease('community_report_user', user.id, hit);
       if (err.code === 'REPORT_TARGET_NOT_FOUND') { sendAuthJson(res, 404, { error: err.message }); return true; }
       if (err.code === 'REPORT_OWN_CONTENT' || err.code === 'REPORT_INVALID_REASON') { sendAuthJson(res, 400, { error: err.message }); return true; }
       communityServerError(res, 'report', err);
@@ -15288,7 +15528,7 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
         res.end(JSON.stringify({ message: 'Thanks! Your submission is under review.' }));
         return;
       }
-      const rawIp = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
+      const rawIp = getClientIp(req);
       const ip = rawIp.replace(/^::ffff:/, '');
       if (!checkSubmissionRateLimit(ip)) {
         res.writeHead(429, { 'Content-Type': 'application/json' });
@@ -15454,7 +15694,7 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
       res.end(JSON.stringify({ error: 'Invalid post type.' }));
       return;
     }
-    const clientIp = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    const clientIp = getClientIp(req);
     const ua = req.headers['user-agent'] || '';
     const railAdminSession = verifyAdmin(req);
     const images = (Array.isArray(body.images) ? body.images : []).slice(0, 3)
@@ -15504,7 +15744,7 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
   // POST /api/rail/posts/:id/like
   if (pathname.match(/^\/api\/rail\/posts\/([^/]+)\/like$/) && req.method === 'POST') {
     const postId = pathname.split('/')[4];
-    const clientIp = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    const clientIp = getClientIp(req);
     try {
       const result = await likeRailPost(postId, clientIp);
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -15516,19 +15756,31 @@ Return ONLY valid JSON (no markdown fences) with EXACTLY these fields:
     return;
   }
 
-  // POST /api/rail/posts/:id/report
-  if (pathname.match(/^\/api\/rail\/posts\/([^/]+)\/report$/) && req.method === 'POST') {
-    const postId = pathname.split('/')[4];
-    let body;
-    try { body = await parseJsonBody(req); } catch { body = {}; }
-    const clientIp = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  // POST /api/rail/posts/:id/report — anonymous reporting (sign-in optional)
+  const railReportMatch = pathname.match(/^\/api\/rail\/posts\/([^/]+)\/report$/);
+  if (railReportMatch && req.method === 'POST') {
+    const sendJson = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    const parsedBody = await readCommunityJsonBody(req, { typeStatus: 415 });
+    if (!parsedBody.body) { sendJson(parsedBody.status, { error: reportBodyError(parsedBody.status) }); return; }
+    const b = parsedBody.body;
+    const reportType = typeof b.reportType === 'string' ? b.reportType : '';
+    if (!Object.prototype.hasOwnProperty.call(RAIL_REPORT_TYPES, reportType)) { sendJson(400, { error: 'Pick a reason for your report.' }); return; }
+    const rawDetails = typeof b.details === 'string' ? b.details : (typeof b.description === 'string' ? b.description : '');
+    const details = cleanProfileText(rawDetails);
+    if (details.length > CONTENT_REPORT_DETAILS_MAX) { sendJson(400, { error: `Keep details to ${CONTENT_REPORT_DETAILS_MAX} characters or fewer.` }); return; }
+    let postId = '';
+    try { postId = decodeURIComponent(railReportMatch[1]); } catch { postId = ''; }
+    if (!postId || postId.length > 100) { sendJson(404, { error: 'That post is no longer available.' }); return; }
     try {
-      await reportRailPost(postId, body.reportType || 'other', body.description || '', clientIp);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
+      const viewer = await getCurrentUser(req);
+      const rKey = viewer ? reporterKey('user', viewer.id) : reporterKey('ip', getClientIp(req));
+      const result = await reportRailPost({ postId, reportType, details, reporterKey: rKey });
+      if (result.status === 'not_found') { sendJson(404, { error: 'That post is no longer available.' }); return; }
+      if (result.status === 'rate_limited') { sendJson(429, { error: "You've sent a lot of reports. Try again later." }); return; }
+      sendJson(200, { ok: true, already_reported: result.status === 'duplicate', message: 'Thanks. Our moderators review reports within 24 hours.' });
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      console.error('[rail] report failed:', err && err.code ? err.code : 'error');
+      sendJson(500, { error: 'Something went wrong. Please try again.' });
     }
     return;
   }
@@ -16046,6 +16298,7 @@ async function start() {
   }).catch((err) => console.error('[media] queue run failed:', err && err.code ? err.code : 'error'));
   setTimeout(runMediaQueue, 30 * 1000).unref();
   setInterval(runMediaQueue, 10 * 60 * 1000).unref();
+  startModeratorNotificationSweep();
 }
 
 // `node server.js` (Railway / npm start) boots the server. Requiring the file
@@ -16146,6 +16399,12 @@ module.exports = {
   deleteSubmissionById,
   notifyModeratorsOfReport,
   waitForModeratorNotifications,
+  runModeratorNotificationSweep,
+  claimModeratorNotification,
+  moderatorRetryDelayMs,
+  MODERATOR_EMAIL_MAX_ATTEMPTS,
+  getClientIp,
+  reporterKey,
   getModerationSummary,
   moderatorRecipients,
   MODERATOR_EMAIL_HOURLY_MAX,
