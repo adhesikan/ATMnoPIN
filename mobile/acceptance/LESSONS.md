@@ -150,6 +150,27 @@ shrink on iOS).
 - **The share sheet differs by runtime.** iOS 26 has a Close button; older
   runtimes (iPhone SE) don't, and a tap above the sheet doesn't always dismiss
   it. Swipe the sheet down, then tap outside it as a fallback.
+- **Test every user-facing dialog path after a relaunch, not just once.** The
+  Block freeze only appeared after a relaunch. Report flows (Rail, AI results)
+  get the same treatment: RELAUNCH-REPORT-n relaunches, then reports again
+  and expects "already reported". That proves the in-page dialog *and* the
+  server's duplicate detection still answer. A repeat with a known expected
+  outcome makes the scenario deterministic without new seed data.
+- **Gate native dialogs statically as well as in the simulator.** A
+  server-side smoke test (`scripts/smoke-moderation-hardening.js`) renders
+  every app-accessible page with the app user agent and fails on
+  `alert`/`confirm`/`prompt` in inline scripts or handler attributes. It is
+  seconds of CPU instead of a macOS runner, and catches the regression before
+  any cloud run. Scan executable code only, not prose ("prompt (optional)").
+- **Seed through the real APIs.** The Rail fixture is created with the admin
+  session through `POST /api/rail/posts` (admin posts publish directly)
+  rather than raw SQL, so the acceptance data follows the same validation
+  as production.
+- **Focus moves into a dialog that opens a text field.** For a details-only
+  dialog (AI report), opening focuses the text field and may raise the
+  keyboard, which can cover the Send button on a small phone. Blur before
+  tapping Send in the harness. Real users can scroll the dialog, whose height
+  is capped by the safe areas.
 
 ## 5. Cost and runner availability
 
