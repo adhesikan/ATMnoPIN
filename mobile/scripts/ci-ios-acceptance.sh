@@ -77,7 +77,7 @@ run_device() { # label runtime-id devicetype-id name small(0/1) record(0/1)
     sleep 2
   fi
   local started=$(date +%s)
-  TEST_RUNNER_SHOT_DIR="$OUT" TEST_RUNNER_DEVICE_LABEL="$label" TEST_RUNNER_DEVICE_SMALL="$small" TEST_RUNNER_CI_BASE="https://localhost:3443" TEST_RUNNER_ONLY="${ACCEPTANCE_ONLY:-}" TEST_RUNNER_RELAUNCH_BLOCK_REPEAT="${RELAUNCH_BLOCK_REPEAT:-0}" \
+  TEST_RUNNER_SHOT_DIR="$OUT" TEST_RUNNER_DEVICE_LABEL="$label" TEST_RUNNER_DEVICE_SMALL="$small" TEST_RUNNER_CI_BASE="https://localhost:3443" TEST_RUNNER_ONLY="${ACCEPTANCE_ONLY:-}" TEST_RUNNER_RELAUNCH_BLOCK_REPEAT="${RELAUNCH_BLOCK_REPEAT:-0}" TEST_RUNNER_RELAUNCH_REPORT_REPEAT="${RELAUNCH_REPORT_REPEAT:-0}" \
     xcodebuild test-without-building -xctestrun "$xctestrun" -destination "id=$udid" \
     -resultBundlePath "$OUT/$label.xcresult" > "$OUT/$label-xcodebuild.log" 2>&1
   local rc=$?

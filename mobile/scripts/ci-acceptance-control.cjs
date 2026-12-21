@@ -28,6 +28,8 @@ module.exports = function acceptanceControl(app, { capturedCodes, capturedModera
   const resultWaiters = new Map();
   let cmdSeq = 0;
   let sharkCookie = '';
+  let aiSetupPath = '';
+  let adminCookie = '';
 
   const DRIVER_TAG = '<script src="/__ci/driver.js"></script>';
   const DRIVER_JS = `(function () {
@@ -281,11 +283,15 @@ module.exports = function acceptanceControl(app, { capturedCodes, capturedModera
         json(res, 400, { error: 'unknown action' });
         return;
       }
+      if (p === '/__ci/ai-setup-url') { json(res, 200, { path: aiSetupPath }); return; }
       if (p === '/__ci/state') {
         const reports = await app.listOpenContentReports(500);
+        const summary = adminCookie ? await selfRequest('GET', '/api/admin/reports/summary', null, adminCookie) : null;
         json(res, 200, {
           open_reports: reports.length,
           report_targets: reports.map((r) => r.target_type),
+          ai_reports: reports.filter((r) => r.target_type === 'ai_output').reduce((n, r) => n + (r.report_count || 0), 0),
+          rail_reports: summary && summary.json ? summary.json.rail_reports_7d : null,
           moderator_emails: capturedModeratorMail.length,
           moderator_subjects: capturedModeratorMail.slice(-5),
         });
@@ -316,17 +322,22 @@ module.exports = function acceptanceControl(app, { capturedCodes, capturedModera
     try {
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
+      const editToken = crypto.randomUUID();
       await app.insertPlayerSubmissionRow({
-        id, slug: 'synthetic-shark', edit_token: crypto.randomUUID(), name: 'Synthetic Shark', nickname: 'Synthetic Shark',
+        id, slug: 'synthetic-shark', edit_token: editToken, name: 'Synthetic Shark', nickname: 'Synthetic Shark',
         email: 'synthetic-player@example.com', city: '', favorite_casino: '', favorite_game: 'Cash games',
         playing_style: 'Aggressive (synthetic CI profile)', biggest_strength: 'Never folds the river', biggest_weakness: 'Never folds the river',
         funniest_habit: 'Counts chips out loud', tagline: 'A synthetic shark for app testing', table_reputation: 'Test fixture', bio: 'This profile exists only on the CI runner.',
         friends_opinion: '', biggest_accomplishment: '', biggest_goal: '', funny_story: '', bad_beat_story: '', social_link: '', photo_url: '',
         permission_granted: true, consent_at: now, consent_source: 'ci_synthetic', status: 'approved', approved_at: now,
         submitted_for_review: true, submitted_at: now, badge: '', badges: [], points: 0, point_log: [], featured_on_home: false,
-        is_monthly_winner: false, admin_notes: '', ai_personality: null, ai_chronicles: [], completion_score: 60, created_at: now, updated_at: now,
+        is_monthly_winner: false, admin_notes: '',
+        // An approved AI result so AI-REPORT-1 has something to report on /profile/setup.
+        ai_personality: { status: 'approved', text: 'Synthetic AI personality: plays every pot like the river owes them money. (CI fixture)', tagline: 'Synthetic CI tagline', generated_at: now },
+        ai_chronicles: [], completion_score: 60, created_at: now, updated_at: now,
       });
       await app.createUserProfileLink(shark.id, id);
+      aiSetupPath = '/profile/setup/' + editToken;
     } catch (e) { console.log('ci seed: profile skipped:', e.message); }
     // Publish a few seeded Poker Wildlife species and one blog post through the
     // real admin API (CI admin password from ci-synthetic-server.cjs).
@@ -334,6 +345,13 @@ module.exports = function acceptanceControl(app, { capturedCodes, capturedModera
       const login = await selfRequest('POST', '/api/admin/login', { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD });
       const setCookie = [].concat(login.headers && login.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
       if (login.status !== 200 || !setCookie) throw new Error('admin login ' + login.status);
+      adminCookie = setCookie;
+      // One published Rail post (admin submissions are approved directly) for RAIL-REPORT-1.
+      const rail = await selfRequest('POST', '/api/rail/posts', {
+        authorName: 'Synthetic Railbird', authorEmail: 'synthetic-rail@example.com', postType: 'bad_beat',
+        title: 'Synthetic CI bad beat', content: 'Synthetic CI Rail post: quads lose to a straight flush. This post exists only on the build runner.',
+      }, setCookie);
+      console.log(`ci seed: rail post ${rail.status} ${rail.json && rail.json.status}`);
       const list = await selfRequest('GET', '/api/admin/wildlife', null, setCookie);
       const species = (list.json && (list.json.species || list.json.items || list.json)) || [];
       let n = 0;

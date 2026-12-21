@@ -311,6 +311,81 @@ final class AcceptanceTests: XCTestCase {
     return "in-page dialog from \(base); blocked; posts hidden; unblocked from My ATM; posts back; page responsive"
   }
 
+  /// Rail ⚑ Report → in-page dialog (Rail reasons, no native prompt) → Send.
+  /// expectNew: first report of the post (stored + moderator email) vs a repeat
+  /// ("already reported"). Closes the dialog and checks focus returns.
+  func railReport(shotPrefix: String, expectNew: Bool) throws -> String {
+    let before = request("GET", "/__ci/state")
+    try go("/rail", expect: "/rail")
+    try assertTestingBranchServer()
+    if !jsBool("return !!document.querySelector('.rail-report-btn[data-report-kind=rail]');") { throw Fail(reason: "no Rail post with an in-page Report button (seed missing?)") }
+    try tap(".rail-report-btn[data-report-kind=rail]")
+    try waitFor("Rail report dialog", timeout: 8) { jsBool("return document.getElementById('atmReportDlg').open;") }
+    if app.alerts.firstMatch.exists { throw Fail(reason: "a native dialog appeared instead of / alongside the in-page dialog") }
+    if !jsBool("return !document.getElementById('atmReasonsRail').hidden && document.getElementById('atmReasonsCommunity').hidden;") { throw Fail(reason: "Rail reasons not shown") }
+    try tap("#atmReasonsRail input[value=spam]")
+    shot("\(shotPrefix)-dialog")
+    try tap("#atmReportSend")
+    try waitFor("Rail report confirmation") { !jsString("return document.getElementById('atmReportMsg').textContent.trim();").isEmpty && !jsBool("return /Sending/.test(document.getElementById('atmReportMsg').textContent);") }
+    let msg = jsString("return document.getElementById('atmReportMsg').textContent.trim();")
+    shot("\(shotPrefix)-sent")
+    if app.alerts.firstMatch.exists { throw Fail(reason: "a native alert appeared after sending") }
+    var after: [String: Any] = [:]
+    if expectNew {
+      if !msg.contains("Thanks") { throw Fail(reason: "unexpected message: \(msg)") }
+      try waitFor("Rail report stored and alert sent", timeout: 10) {
+        after = request("GET", "/__ci/state")
+        return ((after["rail_reports"] as? Int) ?? 0) > ((before["rail_reports"] as? Int) ?? 0)
+          && ((after["moderator_emails"] as? Int) ?? 0) > ((before["moderator_emails"] as? Int) ?? 0)
+      }
+    } else {
+      if !msg.contains("already reported") { throw Fail(reason: "expected \"already reported\", got: \(msg)") }
+      after = request("GET", "/__ci/state")
+      if ((after["rail_reports"] as? Int) ?? -1) != ((before["rail_reports"] as? Int) ?? -2) { throw Fail(reason: "a repeat report was stored again") }
+    }
+    try tap("#atmReportCancel")
+    try waitFor("dialog closed") { !jsBool("return document.getElementById('atmReportDlg').open;") }
+    if !jsBool("return !!document.activeElement && document.activeElement.classList.contains('rail-report-btn');") { throw Fail(reason: "focus not returned to the Report button") }
+    _ = try js("return 1;", timeout: 5)
+    return "\"\(msg)\"; Rail reports \(before["rail_reports"] ?? 0) → \(after["rail_reports"] ?? 0); focus restored; page responsive"
+  }
+
+  /// "Report AI result" on /profile/setup → in-page dialog (no prompt/alert) → Send.
+  func aiReport(shotPrefix: String, expectNew: Bool) throws -> String {
+    guard let path = request("GET", "/__ci/ai-setup-url")["path"] as? String, !path.isEmpty else { throw Untested(reason: "no seeded AI result") }
+    let before = request("GET", "/__ci/state")
+    try go(path, expect: "/profile/setup/")
+    if !jsBool("return !!document.querySelector('[data-ai-report=ai_personality]') && !!document.getElementById('atmReportDlg');") { throw Fail(reason: "no AI report button / in-page dialog on the page") }
+    try tap("[data-ai-report=ai_personality]")
+    try waitFor("AI report dialog", timeout: 8) { jsBool("return document.getElementById('atmReportDlg').open;") }
+    if app.alerts.firstMatch.exists { throw Fail(reason: "a native dialog appeared instead of / alongside the in-page dialog") }
+    if jsString("return document.getElementById('atmReportTitle').textContent;") != "Report AI result" { throw Fail(reason: "wrong dialog title") }
+    hideKeyboard() // details field takes focus on open; the Send button must not sit behind the keyboard
+    shot("\(shotPrefix)-dialog")
+    try tap("#atmReportSend")
+    try waitFor("AI report confirmation") { !jsString("return document.getElementById('atmReportMsg').textContent.trim();").isEmpty && !jsBool("return /Sending/.test(document.getElementById('atmReportMsg').textContent);") }
+    let msg = jsString("return document.getElementById('atmReportMsg').textContent.trim();")
+    shot("\(shotPrefix)-sent")
+    if app.alerts.firstMatch.exists { throw Fail(reason: "a native alert appeared after sending") }
+    var after: [String: Any] = [:]
+    if expectNew {
+      if !msg.contains("Thanks") { throw Fail(reason: "unexpected message: \(msg)") }
+      try waitFor("AI report stored and alert sent", timeout: 10) {
+        after = request("GET", "/__ci/state")
+        return ((after["ai_reports"] as? Int) ?? 0) > ((before["ai_reports"] as? Int) ?? 0)
+          && ((after["moderator_emails"] as? Int) ?? 0) > ((before["moderator_emails"] as? Int) ?? 0)
+      }
+    } else {
+      if !msg.contains("already reported") { throw Fail(reason: "expected \"already reported\", got: \(msg)") }
+      after = request("GET", "/__ci/state")
+    }
+    try tap("#atmReportCancel")
+    try waitFor("dialog closed") { !jsBool("return document.getElementById('atmReportDlg').open;") }
+    if !jsBool("return !!document.activeElement && document.activeElement.hasAttribute('data-ai-report');") { throw Fail(reason: "focus not returned to the AI report button") }
+    _ = try js("return 1;", timeout: 5)
+    return "\"\(msg)\"; AI reports \(before["ai_reports"] ?? 0) → \(after["ai_reports"] ?? 0); focus restored; page responsive"
+  }
+
   func testAcceptance() throws {
     continueAfterFailure = true
     let isSmall = env["DEVICE_SMALL"] == "1"
@@ -570,6 +645,14 @@ final class AcceptanceTests: XCTestCase {
       return "\"\(msg)\"; open reports \(before["open_reports"] ?? 0) → \(after["open_reports"] ?? 0), moderator email captured"
     }
 
+    scenario("RAIL-REPORT-1", "Report a Rail post with the in-page dialog (anonymous reporting); moderators alerted") {
+      return try railReport(shotPrefix: "rail-report", expectNew: true)
+    }
+
+    scenario("AI-REPORT-1", "Report an AI result with the in-page dialog; moderators alerted") {
+      return try aiReport(shotPrefix: "ai-report", expectNew: true)
+    }
+
     scenario("BLOCK-1", "Block a member (in-page confirmation), their posts disappear; unblock from My ATM") {
       return try blockAndUnblock(shotPrefix: "block")
     }
@@ -585,6 +668,22 @@ final class AcceptanceTests: XCTestCase {
           if (authMe()["authenticated"] as? Bool) != true { throw Fail(reason: "signed out after relaunch") }
           let r = try blockAndUnblock(shotPrefix: "relaunch\(round)")
           return "relaunched; " + r
+        }
+      }
+    }
+
+    let relaunchReportRepeats = Int(env["RELAUNCH_REPORT_REPEAT"] ?? "0") ?? 0
+    if relaunchReportRepeats > 0 {
+      for round in 1...relaunchReportRepeats {
+        scenario("RELAUNCH-REPORT-\(round)", "Relaunch the app, then report a Rail post and an AI result via the in-page dialog (round \(round) of \(relaunchReportRepeats))") {
+          app.terminate()
+          let seq = lastSeq()
+          app.activate()
+          try waitLoad(after: seq, path: "/", timeout: 90)
+          if (authMe()["authenticated"] as? Bool) != true { throw Fail(reason: "signed out after relaunch") }
+          let rail = try railReport(shotPrefix: "relaunch-rail\(round)", expectNew: false)
+          let ai = try aiReport(shotPrefix: "relaunch-ai\(round)", expectNew: false)
+          return "relaunched; Rail: " + rail + " | AI: " + ai
         }
       }
     }
