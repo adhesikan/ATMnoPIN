@@ -13915,7 +13915,15 @@ function renderSafetyWidget(loginUrl) {
     }
     function openModal(d) { if (d.showModal) { if (!d.open) d.showModal(); } else d.setAttribute('open', ''); }
     function closeModal(d) { if (d.close) { if (d.open) d.close(); } else d.removeAttribute('open'); }
-    function restoreFocus(el) { if (el && document.contains(el) && el.focus && !(el.closest && el.closest('dialog:not([open])'))) el.focus(); }
+    // Return focus to the trigger; a trigger inside a now-closed menu hands
+    // focus to that menu's toggle instead (a hidden element cannot take focus).
+    function restoreFocus(el) {
+      if (!el || !document.contains(el) || !el.focus) return;
+      var menu = el.closest ? el.closest('details:not([open])') : null;
+      if (menu && menu.querySelector('summary')) el = menu.querySelector('summary');
+      if (el.closest && el.closest('dialog:not([open])')) return;
+      el.focus();
+    }
     // Report dialog (no native prompt or alert dialogs: see NATIVE-DIALOG-RISKS.md).
     function openReport(cfg, trigger) {
       current = cfg; reportBusy = false;
