@@ -121,6 +121,19 @@ shrink on iOS).
   (`Documents/…`) and copy it out with
   `simctl get_app_container <udid> <bundle> data`. Always log one line at
   startup, so an empty log means "capture broken", not "path not taken".
+- **Keep-alive race on the test-control connection** (run 50908634372, large
+  phone, NAV-1). The XCUITest runner's `URLSession` reused a pooled HTTPS
+  connection to the CI server after about 15 s idle. Node's `https` server
+  closes idle keep-alive sockets after 5 s (default `keepAliveTimeout`), so the
+  request was sent (534 bytes) and nothing came back:
+  `NSURLErrorDomain -1005 "The network connection was lost"`. The next
+  scenario (NAV-2) failed as a knock-on, because it relies on NAV-1's page.
+  This is a harness fault, not the app. Rules: set the CI server's
+  `keepAliveTimeout` well above any idle gap in the test (e.g. 120 s, with
+  `headersTimeout` a little higher), or send `Connection: close` on control
+  requests. Don't blindly retry non-idempotent control calls such as script
+  exec. Make scenarios set up their own starting page instead of relying on
+  the previous one, so one failure doesn't cascade.
 - **Exec channels race page reloads.** A script sent while the page is
   reloading (e.g. after a form submit that calls `location.reload()`) goes to
   the unloading page and never answers. Wait for the new page load before
