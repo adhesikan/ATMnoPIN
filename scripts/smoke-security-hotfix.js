@@ -20,6 +20,8 @@ const DB_FILE = path.join(os.tmpdir(), `security-hotfix-smoke-${Date.now()}.sqli
 const ADMIN_EMAIL = 'smoke-admin@example.com';
 const ADMIN_PASSWORD = 'smoke-admin-pass-123';
 process.env.SQLITE_DB_FILE = DB_FILE;
+// Tests stand in for distinct clients with X-Forwarded-For (one trusted proxy).
+process.env.CLIENT_IP_SOURCE = 'x-forwarded-for';
 process.env.ADMIN_EMAIL = ADMIN_EMAIL;
 // Postgres runs set DATABASE_URL, i.e. production mode, where only the SHA-256 hash is accepted.
 process.env.ADMIN_PASSWORD_HASH = require('crypto').createHash('sha256').update(ADMIN_PASSWORD).digest('hex');

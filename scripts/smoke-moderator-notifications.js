@@ -12,8 +12,11 @@
  * (category, item, time, admin link) and what must NOT be in it (reported
  * text, reporter, note, ids); no duplicates (repeat reports, parallel reports,
  * already-reported); claim released when reports are resolved; Rail one per
- * post per day; reports saved when the email provider fails or is not
- * configured; retry; hourly cap; admin summary API + dashboard banner.
+ * post per day; Rail validation (404 / 400 / duplicates, keyed reporter id,
+ * no raw IP); reports saved when the email provider fails or is not
+ * configured; bounded retries with backoff via the sweep (concurrent sweeps,
+ * compare-and-set claims, stale 'sending' recovery, failed_final reclaimed by
+ * a new report); hourly cap; admin summary API + dashboard banner.
  *
  * Usage:  node scripts/smoke-moderator-notifications.js
  * Exit code 0 = all checks passed, 1 = at least one failure.
@@ -38,6 +41,8 @@ for (const k of ['RAILWAY_ENVIRONMENT', 'RAILWAY_PROJECT_ID', 'RAILWAY_SERVICE_I
 process.env.RESEND_API_KEY = 're_test_not_real';
 process.env.AUTH_EMAIL_FROM = 'ATM <no-reply@example.com>';
 process.env.MODERATOR_EMAIL_RETRY_MS = '20';
+process.env.CLIENT_IP_SOURCE = 'x-forwarded-for';
+process.env.REPORTER_HMAC_KEY = 'smoke-reporter-hmac-key-0123456789abcdef';
 
 const sent = [];
 let resendMode = 'ok'; // ok | fail | fail_once | throw
@@ -65,10 +70,11 @@ function check(name, cond, detail) {
 }
 
 let BASE = '';
-function request(method, urlPath, { cookie, body } = {}) {
+function request(method, urlPath, { cookie, body, ip } = {}) {
   return new Promise((resolve, reject) => {
     const data = body !== undefined ? JSON.stringify(body) : null;
     const headers = {};
+    if (ip) headers['X-Forwarded-For'] = ip;
     if (data != null) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = Buffer.byteLength(data); }
     if (cookie) headers.Cookie = cookie;
     const req = http.request(BASE + urlPath, { method, headers }, (res) => {
@@ -231,23 +237,32 @@ async function main() {
   check('AI output report (signed out) → email', r.status === 200 && okSent().length === n0 + 1);
   check('AI email: category names the feature, no AI text or note', aiMail && aiMail.subject === '[ATM moderation] New report: AI-generated content (Rail AI rewrite)' && !(aiMail.text + aiMail.html).includes('SECRET-AI'));
   db.prepare("INSERT INTO rail_posts (id, status, data) VALUES (?, 'approved', ?)").run('rail-post-1', JSON.stringify({ id: 'rail-post-1', content: 'x' }));
-  db.prepare("INSERT INTO rail_posts (id, status, data) VALUES (?, 'approved', ?)").run('%3Cscript%3E', JSON.stringify({ id: '%3Cscript%3E', content: 'x' }));
+  db.prepare("INSERT INTO rail_posts (id, status, data) VALUES (?, 'approved', ?)").run('rail-post-2', JSON.stringify({ id: 'rail-post-2', content: 'x' }));
+  db.prepare("INSERT INTO rail_posts (id, status, data) VALUES (?, 'pending', ?)").run('rail-pending', JSON.stringify({ id: 'rail-pending', content: 'x' }));
   n0 = okSent().length;
-  r = await request('POST', '/api/rail/posts/no-such-post/report', { body: { reportType: 'spam' } });
+  r = await request('POST', '/api/rail/posts/no-such-post/report', { ip: '198.51.100.7', body: { reportType: 'spam' } });
   await settle();
-  check('Rail report of a post that does not exist: saved, but no email', r.status === 200 && okSent().length === n0 && count("SELECT COUNT(*) AS n FROM rail_reports WHERE post_id = 'no-such-post'") === 1);
-  r = await request('POST', '/api/rail/posts/rail-post-1/report', { body: { reportType: 'harassment', description: 'SECRET-RAIL-NOTE' } });
+  check('Rail report of a post that does not exist: 404, not stored, no email', r.status === 404 && okSent().length === n0 && count("SELECT COUNT(*) AS n FROM rail_reports WHERE post_id = 'no-such-post'") === 0);
+  r = await request('POST', '/api/rail/posts/rail-pending/report', { ip: '198.51.100.7', body: { reportType: 'spam' } });
+  check('Rail report of an unpublished post: 404', r.status === 404 && count("SELECT COUNT(*) AS n FROM rail_reports WHERE post_id = 'rail-pending'") === 0);
+  r = await request('POST', '/api/rail/posts/rail-post-1/report', { ip: '198.51.100.7', body: { reportType: 'harassment', details: 'SECRET-RAIL-NOTE' } });
   await settle();
   const railMail = okSent()[n0] && okSent()[n0].body;
-  check('Rail report → email linking to /admin/rail', r.status === 200 && railMail && railMail.text.includes('https://www.atmwithnopin.com/admin/rail') && /Item: Rail post/.test(railMail.text) && !(railMail.text + railMail.html).includes('SECRET-RAIL'));
+  check('Rail report → email linking to /admin/rail', r.status === 200 && r.json.already_reported === false && railMail && railMail.text.includes('https://www.atmwithnopin.com/admin/rail') && /Item: Rail post/.test(railMail.text) && !(railMail.text + railMail.html).includes('SECRET-RAIL'));
   check('Rail report stored with its post id', count("SELECT COUNT(*) AS n FROM rail_reports WHERE post_id = 'rail-post-1' AND status = 'pending'") === 1);
-  await request('POST', '/api/rail/posts/rail-post-1/report', { body: { reportType: 'spam' } });
+  const railRow = db.prepare("SELECT data FROM rail_reports WHERE post_id = 'rail-post-1'").get();
+  check('Rail report stores a keyed reporter id, never the IP', railRow && !railRow.data.includes('198.51.100.7') && !/reporterIp/.test(railRow.data) && /"reporterKey":"[0-9a-f]{32}"/.test(railRow.data));
+  r = await request('POST', '/api/rail/posts/rail-post-1/report', { ip: '198.51.100.7', body: { reportType: 'spam' } });
+  check('same reporter, same post, same day: already_reported, not stored again', r.status === 200 && r.json.already_reported === true && count("SELECT COUNT(*) AS n FROM rail_reports WHERE post_id = 'rail-post-1'") === 1);
+  r = await request('POST', '/api/rail/posts/rail-post-1/report', { ip: '203.0.113.9', body: { reportType: 'spam' } });
   await settle();
-  check('second Rail report of the same post today: no email', okSent().length === n0 + 1 && count("SELECT COUNT(*) AS n FROM rail_reports WHERE post_id = 'rail-post-1'") === 2);
-  r = await request('POST', '/api/rail/posts/%3Cscript%3E/report', { body: { reportType: 'not-a-type' } });
+  check('second reporter of the same post today: stored, no second email', r.status === 200 && r.json.already_reported === false && okSent().length === n0 + 1 && count("SELECT COUNT(*) AS n FROM rail_reports WHERE post_id = 'rail-post-1'") === 2);
+  r = await request('POST', '/api/rail/posts/rail-post-2/report', { ip: '198.51.100.7', body: { reportType: 'not-a-type' } });
+  check('unknown Rail type → 400, not stored', r.status === 400 && count("SELECT COUNT(*) AS n FROM rail_reports WHERE post_id = 'rail-post-2'") === 0);
+  r = await request('POST', '/api/rail/posts/rail-post-2/report', { ip: '198.51.100.7', body: { reportType: 'other', details: '<script>x</script>' } });
   await settle();
   const odd = okSent()[okSent().length - 1].body;
-  check('unknown Rail type → "Other", no raw input in the email', r.status === 200 && odd.subject.endsWith('New report: Other') && !/not-a-type|<script/i.test(odd.text + odd.html));
+  check('Rail "other" → email category "Other", no raw input in the email', r.status === 200 && odd.subject.endsWith('New report: Other') && !/<script/i.test(odd.text + odd.html));
 
   // ─────────────────────────────────────────────────────────────────────────
   console.log('\nEmail failures never affect reports');
@@ -258,13 +273,49 @@ async function main() {
   r = await request('POST', `/api/community/posts/${p3.id}/report`, { cookie: erin.cookie, body: { reason: 'violence' } });
   check('provider 500 on first try: report still saved, 200', r.status === 200 && count('SELECT COUNT(*) AS n FROM content_reports WHERE target_id = ?', p3.id) === 1);
   await settle();
-  check('retried once, then sent', okSent().length === n0 + 1 && count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = ? AND status = 'sent' AND attempts = 2", `community_post:${p3.id}`) === 1);
+  check('first attempt failed: queued for retry (attempt 1)', count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = ? AND status = 'retry' AND attempts = 1", `community_post:${p3.id}`) === 1);
+  check('backoff: base, 4x, 16x', app.moderatorRetryDelayMs(1) === 20 && app.moderatorRetryDelayMs(2) === 80 && app.moderatorRetryDelayMs(3) === 320);
+  process.env.MODERATOR_EMAIL_RETRY_MS = '600000'; // deterministic "too early", whatever the DB speed
+  await app.runModeratorNotificationSweep();
+  check('sweep before the backoff has passed: nothing sent', okSent().length === n0);
+  process.env.MODERATOR_EMAIL_RETRY_MS = '20';
+  await new Promise((r2) => setTimeout(r2, 40));
+  const sweeps = await Promise.all([app.runModeratorNotificationSweep(), app.runModeratorNotificationSweep()]);
+  check('two concurrent sweeps: retried once, then sent (one email)', okSent().length === n0 + 1 && sweeps.reduce((t, x) => t + x.processed, 0) === 1
+    && count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = ? AND status = 'sent' AND attempts = 2", `community_post:${p3.id}`) === 1);
   const p4 = await app.createCommunityPost({ userId: alice.user.id, channelSlug: 'general', body: 'fourth' });
   resendMode = 'fail';
+  const failedBefore = sent.filter((x) => x.failed).length;
   r = await request('POST', `/api/community/posts/${p4.id}/report`, { cookie: erin.cookie, body: { reason: 'violence' } });
   await settle();
-  check('provider down: report saved, notification marked failed', r.status === 200 && count('SELECT COUNT(*) AS n FROM content_reports WHERE target_id = ?', p4.id) === 1
-    && count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = ? AND status = 'failed'", `community_post:${p4.id}`) === 1);
+  for (let i = 0; i < app.MODERATOR_EMAIL_MAX_ATTEMPTS; i++) { await new Promise((r2) => setTimeout(r2, 20 * Math.pow(4, i) + 30)); await app.runModeratorNotificationSweep(); }
+  check('provider down: report saved; bounded retries, then failed_final', r.status === 200 && count('SELECT COUNT(*) AS n FROM content_reports WHERE target_id = ?', p4.id) === 1
+    && count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = ? AND status = 'failed_final' AND attempts = ?", `community_post:${p4.id}`, app.MODERATOR_EMAIL_MAX_ATTEMPTS) === 1
+    && sent.filter((x) => x.failed).length - failedBefore === app.MODERATOR_EMAIL_MAX_ATTEMPTS, String(sent.filter((x) => x.failed).length - failedBefore));
+  r = await request('GET', '/api/admin/reports/summary', { cookie: admin });
+  check('admin summary shows the undelivered alert', r.json && r.json.email_alerts.failed_24h >= 1);
+  resendMode = 'ok';
+  n0 = okSent().length;
+  const gina = await makeUser('gina@example.com', 'gina');
+  r = await request('POST', `/api/community/posts/${p4.id}/report`, { cookie: gina.cookie, body: { reason: 'spam' } });
+  await settle();
+  check('a new report after a failed alert is not suppressed: email sent', r.status === 200 && okSent().length === n0 + 1
+    && count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = ? AND status = 'sent'", `community_post:${p4.id}`) === 1);
+  // A worker that crashed mid-send leaves a stale 'sending' row: it is recovered.
+  const stale = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+  db.prepare("INSERT INTO moderator_notifications (dedupe_key, target_type, status, attempts, created_at, updated_at) VALUES ('ai_output:stale-1', 'ai_output', 'sending', 0, ?, ?)").run(stale, stale);
+  n0 = okSent().length;
+  await app.runModeratorNotificationSweep();
+  check('stale "sending" row (crashed worker) is retried and sent', okSent().length === n0 + 1 && count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = 'ai_output:stale-1' AND status = 'sent'") === 1);
+  const fresh = new Date().toISOString();
+  db.prepare("INSERT INTO moderator_notifications (dedupe_key, target_type, status, attempts, created_at, updated_at) VALUES ('ai_output:busy-1', 'ai_output', 'sending', 0, ?, ?)").run(fresh, fresh);
+  await app.runModeratorNotificationSweep();
+  check('a "sending" row owned by a live worker is left alone', count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = 'ai_output:busy-1' AND status = 'sending'") === 1);
+  check('claims are compare-and-set: a stale read cannot take the row', (await app.claimModeratorNotification({ dedupe_key: 'ai_output:busy-1', status: 'sending', updated_at: '2000-01-01T00:00:00.000Z' }, new Date().toISOString())) === false);
+  const old = new Date(Date.now() - 25 * 3600 * 1000).toISOString();
+  db.prepare("INSERT INTO moderator_notifications (dedupe_key, target_type, status, attempts, created_at, updated_at) VALUES ('ai_output:old-throttle', 'ai_output', 'throttled', 0, ?, ?)").run(old, old);
+  await app.runModeratorNotificationSweep();
+  check('throttled for over 24 h → failed_final (visible, reclaimable)', count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = 'ai_output:old-throttle' AND status = 'failed_final'") === 1);
   const p5 = await app.createCommunityPost({ userId: alice.user.id, channelSlug: 'general', body: 'fifth' });
   resendMode = 'throw';
   r = await request('POST', `/api/community/posts/${p5.id}/report`, { cookie: erin.cookie, body: { reason: 'spam' } });
@@ -297,7 +348,7 @@ async function main() {
   r = await request('GET', '/api/admin/reports/summary', { cookie: admin });
   const open = count("SELECT COUNT(*) AS n FROM content_reports WHERE status = 'open'");
   check('summary: open report + item counts match the database', r.status === 200 && r.json.open_reports === open && r.json.open_items > 0 && r.json.oldest_open_at, JSON.stringify(r.json));
-  check('summary: Rail reports (7 days)', r.json.rail_reports_7d === 4);
+  check('summary: Rail reports (7 days)', r.json.rail_reports_7d === 3);
   check('summary: email alert status, recipients counted not listed', r.json.email_alerts.configured === true && r.json.email_alerts.recipients === 2 && r.json.email_alerts.failed_24h >= 1 && !JSON.stringify(r.json).includes('mods@example.com'));
   check('summary is no-store', /no-store/.test(r.headers['cache-control'] || ''));
   r = await request('GET', '/admin', { cookie: admin });

@@ -37,6 +37,8 @@ const DB_FILE = path.join(TMP, 'smoke.sqlite');
 
 for (const k of ['RAILWAY_ENVIRONMENT', 'RAILWAY_PROJECT_ID', 'RAILWAY_SERVICE_ID', 'NODE_ENV', 'OPENAI_API_KEY', 'RESEND_API_KEY', 'ADMIN_EMAIL', 'ADMIN_PASSWORD', 'ADMIN_PASSWORD_HASH']) delete process.env[k];
 process.env.SQLITE_DB_FILE = DB_FILE;
+// Tests stand in for distinct clients with X-Forwarded-For (one trusted proxy).
+process.env.CLIENT_IP_SOURCE = 'x-forwarded-for';
 const testDb = require('./lib/test-db');
 const dbInfo = testDb.configure('adminauth');
 const PG_MODE = dbInfo.mode === 'postgres';
@@ -147,7 +149,7 @@ function freePort() {
 
 async function startServer(extraEnv) {
   const port = await freePort();
-  const env = { PATH: process.env.PATH, HOME: process.env.HOME, PORT: String(port), SQLITE_DB_FILE: DB_FILE, ...extraEnv };
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, PORT: String(port), SQLITE_DB_FILE: DB_FILE, CLIENT_IP_SOURCE: 'x-forwarded-for', ...extraEnv };
   if (PG_MODE) env.DATABASE_URL = process.env.DATABASE_URL;
   const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';

@@ -21,6 +21,8 @@ const crypto = require('crypto');
 const DB_FILE = path.join(os.tmpdir(), `ai-profile-smoke-${Date.now()}.sqlite`);
 
 process.env.SQLITE_DB_FILE = DB_FILE;
+// Tests stand in for distinct clients with X-Forwarded-For (one trusted proxy).
+process.env.CLIENT_IP_SOURCE = 'x-forwarded-for';
 const testDb = require('./lib/test-db');
 testDb.configure('ai-profile'); // SQLite by default; fresh Postgres DB when SMOKE_PG_URL is set
 delete process.env.RAILWAY_ENVIRONMENT;
