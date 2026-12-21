@@ -130,7 +130,10 @@ async function main() {
   check('default (not on Railway): socket address; forwarding headers ignored', app.getClientIp(fakeReq({ 'x-forwarded-for': '1.2.3.4', 'x-real-ip': '5.6.7.8' })) === '10.0.0.9');
   process.env.RAILWAY_ENVIRONMENT = 'production';
   check('on Railway (default): X-Real-IP', app.getClientIp(fakeReq({ 'x-forwarded-for': '1.2.3.4', 'x-real-ip': '5.6.7.8' })) === '5.6.7.8');
-  check('on Railway, X-Real-IP missing: socket address, never X-Forwarded-For', app.getClientIp(fakeReq({ 'x-forwarded-for': '1.2.3.4' })) === '10.0.0.9');
+  check('on Railway, X-Real-IP missing: right-most X-Forwarded-For (proxy-added), not the first entry', app.getClientIp(fakeReq({ 'x-forwarded-for': '6.6.6.6, 1.2.3.4' })) === '1.2.3.4');
+  check('… and a one-time warning without addresses', logged.filter((l) => l.startsWith('[client-ip]')).length === 1 && !logged.some((l) => l.startsWith('[client-ip]') && l.includes('1.2.3.4')));
+  app.getClientIp(fakeReq({}));
+  check('on Railway, no headers at all: socket address; warning not repeated', app.getClientIp(fakeReq({})) === '10.0.0.9' && logged.filter((l) => l.startsWith('[client-ip]')).length === 1);
   check('on Railway, junk X-Real-IP rejected', app.getClientIp(fakeReq({ 'x-real-ip': '<script>' })) === '10.0.0.9');
   delete process.env.RAILWAY_ENVIRONMENT;
   process.env.CLIENT_IP_SOURCE = 'x-forwarded-for';
@@ -140,6 +143,15 @@ async function main() {
   check('socket mode', app.getClientIp(fakeReq({ 'x-real-ip': '5.6.7.8' }, '::ffff:10.1.1.1')) === '10.1.1.1');
   process.env.CLIENT_IP_SOURCE = 'nonsense';
   check('unknown CLIENT_IP_SOURCE falls back to the safe default', app.getClientIp(fakeReq({ 'x-forwarded-for': '1.2.3.4' })) === '10.0.0.9');
+  delete process.env.CLIENT_IP_SOURCE;
+
+  r = await request('GET', '/api/admin/client-ip-check');
+  check('client IP check is admin-only (401 signed out)', r.status === 401);
+  const adminLogin = await request('POST', '/api/admin/login', { body: { email: process.env.ADMIN_EMAIL, password: 'smoke-admin-pass-123' } });
+  const adminCookie = String([].concat(adminLogin.headers['set-cookie'] || [])[0] || '').split(';')[0];
+  process.env.CLIENT_IP_SOURCE = 'x-forwarded-for';
+  r = await request('GET', '/api/admin/client-ip-check', { cookie: adminCookie, xff: '6.6.6.6, 198.51.100.200' });
+  check('client IP check: shows source and the resolved (right-most) address', r.status === 200 && r.json.source === 'x-forwarded-for' && r.json.resolved_ip === '198.51.100.200' && r.json.x_forwarded_for_entries === 2 && /no-store/.test(r.headers['cache-control'] || ''));
   delete process.env.CLIENT_IP_SOURCE;
 
   // ─────────────────────────────────────────────────────────────────────────

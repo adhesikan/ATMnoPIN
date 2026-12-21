@@ -964,16 +964,46 @@ function clientIpSource() {
   return (process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID || process.env.RAILWAY_SERVICE_ID) ? 'x-real-ip' : 'socket';
 }
 
+function validIpToken(v) {
+  const ip = String(v || '').trim();
+  return ip && ip.length <= 64 && !/[^0-9a-fA-F:.%]/.test(ip) ? ip : '';
+}
+
+function rightmostForwardedFor(req) {
+  const parts = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+  return parts.length ? validIpToken(parts[parts.length - 1]) : '';
+}
+
+// x-real-ip mode without the header falls back to the right-most
+// X-Forwarded-For entry (added by the proxy) before the socket address: on
+// Railway the socket is the proxy, and keying every visitor to it would turn
+// per-IP limits into site-wide ones. Logged once, without addresses.
+let missingRealIpLogged = false;
 function getClientIp(req) {
   const source = clientIpSource();
   let ip = '';
-  if (source === 'x-real-ip') ip = String(req.headers['x-real-ip'] || '').trim();
-  else if (source === 'x-forwarded-for') {
-    const parts = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
-    ip = parts.length ? parts[parts.length - 1] : '';
-  }
-  if (!ip || ip.length > 64 || /[^0-9a-fA-F:.%]/.test(ip)) ip = req.socket?.remoteAddress || 'unknown';
+  if (source === 'x-real-ip') {
+    ip = validIpToken(req.headers['x-real-ip']);
+    if (!ip) {
+      ip = rightmostForwardedFor(req);
+      if (!missingRealIpLogged) { missingRealIpLogged = true; console.warn('[client-ip] X-Real-IP missing or invalid; using the right-most X-Forwarded-For entry. Check CLIENT_IP_SOURCE.'); }
+    }
+  } else if (source === 'x-forwarded-for') ip = rightmostForwardedFor(req);
+  if (!ip) ip = req.socket?.remoteAddress || 'unknown';
   return String(ip).replace(/^::ffff:/, '');
+}
+
+// Admin-only: shows how the server resolves the caller's own address, so the
+// owner can confirm after a deploy that a forged X-Forwarded-For changes nothing.
+function clientIpDiagnostics(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+  return {
+    source: clientIpSource(),
+    resolved_ip: getClientIp(req),
+    x_real_ip: validIpToken(req.headers['x-real-ip']) || null,
+    x_forwarded_for_entries: xff.length,
+    x_forwarded_for_rightmost: xff.length ? xff[xff.length - 1].slice(0, 64) : null,
+  };
 }
 
 function getAuthClientIp(req) {
@@ -14533,6 +14563,10 @@ async function handleAdminAccountRoutes(req, res, pathname) {
     return true;
   }
 
+  if (pathname === '/api/admin/client-ip-check' && method === 'GET') {
+    sendAuthJson(res, 200, { ok: true, ...clientIpDiagnostics(req) });
+    return true;
+  }
   if (pathname === '/api/admin/reports/summary' && method === 'GET') {
     try { sendAuthJson(res, 200, { ok: true, ...(await getModerationSummary()) }); } catch (err) { adminAccountError(res, 'reports-summary', err); }
     return true;
@@ -16471,6 +16505,7 @@ module.exports = {
   moderatorRetryDelayMs,
   MODERATOR_EMAIL_MAX_ATTEMPTS,
   getClientIp,
+  clientIpDiagnostics,
   reporterKey,
   getModerationSummary,
   moderatorRecipients,
