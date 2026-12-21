@@ -1786,28 +1786,7 @@ const AI_REPORT_FEATURES = {
 function renderAIReportButton(feature, targetSelector) {
   return `<button type="button" class="ai-report-btn" data-ai-report="${escapeHtml(feature)}" data-ai-report-target="${escapeHtml(targetSelector)}" style="background:none;border:none;color:var(--gray);font:inherit;font-size:.66rem;text-decoration:underline;cursor:pointer;padding:.3rem 0;text-transform:none;letter-spacing:0;">&#x2691; Report AI result</button>`;
 }
-const AI_REPORT_SCRIPT = `<script>
-(function () {
-  if (window.__atmAIReport) return; window.__atmAIReport = true;
-  document.addEventListener('click', function (e) {
-    var b = e.target && e.target.closest ? e.target.closest('[data-ai-report]') : null;
-    if (!b) return;
-    e.preventDefault();
-    var t = document.querySelector(b.getAttribute('data-ai-report-target'));
-    var text = t ? ((t.tagName === 'TEXTAREA' || t.tagName === 'INPUT') ? t.value : t.innerText) : '';
-    text = String(text || '').trim();
-    if (!text) { alert('There is no AI result to report yet.'); return; }
-    var why = window.prompt('Report this AI-generated content to our moderators. What is wrong with it? (optional)', '');
-    if (why === null) return;
-    fetch('/api/ai/report', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feature: b.getAttribute('data-ai-report'), content: text.slice(0, 4000), details: String(why).slice(0, 500) }) })
-      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) {
-        alert(r.ok ? 'Thanks. Our moderators review reports within 24 hours.' : (d.error || 'Could not send the report. Please try again.'));
-      }); })
-      .catch(function () { alert('Network error. Please try again.'); });
-  });
-})();
-</script>`;
+// AI-result reports use the shared report dialog in renderSafetyWidget().
 
 async function createAIOutputReport({ reporterId, feature, content, details = '' }) {
   if (!Object.prototype.hasOwnProperty.call(AI_REPORT_FEATURES, feature)) throw identityError('REPORT_INVALID_TARGET', 'That cannot be reported.');
@@ -8175,7 +8154,7 @@ function renderRailPostCard(post) {
     <span class="rail-author">&#x2666; ${escapeHtml(post.authorName || 'Anonymous')}</span>
     <div class="rail-actions">
       <button class="rail-like-btn" onclick="railLike(this,'${escapeHtml(post.id)}')" title="Like this post">&#x2665; <span class="rail-lc">${post.likeCount || 0}</span></button>
-      <button class="rail-report-btn" onclick="railReport('${escapeHtml(post.id)}')" title="Report this post">&#x2691; Report</button>
+      <button type="button" class="rail-report-btn" data-report-kind="rail" data-report-url="/api/rail/posts/${escapeHtml(encodeURIComponent(post.id))}/report" title="Report this post" aria-haspopup="dialog">&#x2691; Report</button>
     </div>
   </div>
 </article>`;
@@ -8426,12 +8405,12 @@ function renderRailPage(posts, total, page, filters, isAdmin = false) {
         </div>
         ${isAdmin ? '' : renderAIConsentCheckbox('railAIConsent', 'the story I typed')}
         ${isAdmin ? '' : `<div id="railAIReport" style="display:none;">${renderAIReportButton('rail_rewrite', '#railPostForm [name="content"]')}</div>`}
-        ${isAdmin ? '' : AI_REPORT_SCRIPT}
       </form>
     </div>
 
   </div>
 </div>
+${renderSafetyWidget('/login?next=/rail')}
 
 <script>
 var RAIL_IS_ADMIN = ${isAdmin ? 'true' : 'false'};
@@ -8461,7 +8440,7 @@ function railCloseComposer() {
 }
 function railAgeConfirm() {
   if (!document.getElementById('ageCheck').checked) {
-    alert('You must confirm you are at least 21 years old to post on The Rail.');
+    atmNotify('You must confirm you are at least 21 years old to post on The Rail.', 'error');
     return;
   }
   localStorage.setItem('rail_age_ok', '1');
@@ -8470,9 +8449,9 @@ function railAgeConfirm() {
 }
 async function railAIRewrite() {
   var content = document.querySelector('#railPostForm [name="content"]').value.trim();
-  if (!content) { alert('Write your story first, then let ATM AI improve it.'); return; }
+  if (!content) { atmNotify('Write your story first, then let ATM AI improve it.', 'error'); return; }
   var consentEl = document.getElementById('railAIConsent');
-  if (consentEl && !consentEl.checked) { alert('Please tick the box to agree to send your story to OpenAI first.'); return; }
+  if (consentEl && !consentEl.checked) { atmNotify('Please tick the box to agree to send your story to OpenAI first.', 'error'); return; }
   var tone = document.getElementById('railAITone').value;
   var btn = document.getElementById('railAIBtn');
   btn.disabled = true; btn.textContent = '\\u2736 Rewriting…';
@@ -8486,9 +8465,9 @@ async function railAIRewrite() {
       document.querySelector('#railPostForm [name="content"]').value = d.rewritten;
       var rep = document.getElementById('railAIReport'); if (rep) rep.style.display = 'block';
     } else {
-      alert('AI rewrite unavailable: ' + (d.error || 'try again shortly'));
+      atmNotify('AI rewrite unavailable: ' + (d.error || 'try again shortly'), 'error');
     }
-  } catch(e) { alert('AI rewrite failed. Please try again.'); }
+  } catch(e) { atmNotify('AI rewrite failed. Please try again.', 'error'); }
   finally { btn.disabled = false; btn.textContent = '\\u2736 Rewrite with ATM AI'; }
 }
 async function railImagesSelected(input) {
@@ -8496,9 +8475,9 @@ async function railImagesSelected(input) {
   input.value = '';
   var status = document.getElementById('railImageStatus');
   for (var i = 0; i < files.length; i++) {
-    if (railImages.length >= 3) { alert('Maximum 3 photos per post.'); break; }
+    if (railImages.length >= 3) { atmNotify('Maximum 3 photos per post.', 'error'); break; }
     var f = files[i];
-    if (f.size > 5 * 1024 * 1024) { alert(f.name + ' is over 5MB — skipped.'); continue; }
+    if (f.size > 5 * 1024 * 1024) { atmNotify(f.name + ' is over 5MB — skipped.', 'error'); continue; }
     status.textContent = 'Uploading ' + f.name + '\\u2026';
     try {
       var form = new FormData();
@@ -8506,8 +8485,8 @@ async function railImagesSelected(input) {
       var r = await fetch('/api/rail/upload', { method: 'POST', body: form });
       var d = await r.json();
       if (d.ok && d.url) railImages.push({ url: d.url, alt: f.name });
-      else alert('Upload failed: ' + (d.error || 'please try again'));
-    } catch(e) { alert('Upload failed. Please try again.'); }
+      else atmNotify('Upload failed: ' + (d.error || 'please try again'), 'error');
+    } catch(e) { atmNotify('Upload failed. Please try again.', 'error'); }
     status.textContent = '';
   }
   railRenderImagePreviews();
@@ -8594,21 +8573,6 @@ async function railLike(btn, postId) {
     else if (d.alreadyLiked) { btn.style.opacity = '.55'; }
   } catch(e) {}
   finally { btn.disabled = false; }
-}
-async function railReport(postId) {
-  var types = ['Harassment','Spam','Private Information','Copyright','Cheating Accusation','Offensive Content','Other'];
-  var choice = prompt('Report reason (enter 1\\u20137):\\n\\n' + types.map(function(t,i){return (i+1)+'. '+t;}).join('\\n'));
-  if (!choice) return;
-  var idx = parseInt(choice) - 1;
-  var keys = ['harassment','spam','private_info','copyright','cheating_accusation','offensive','other'];
-  var reportType = keys[idx] || 'other';
-  try {
-    await fetch('/api/rail/posts/' + postId + '/report', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ reportType: reportType })
-    });
-    alert('Report submitted. Thank you for keeping The Rail safe.');
-  } catch(e) {}
 }
 </script>
 `);
@@ -10610,7 +10574,7 @@ function renderProfileSetupPage(profile) {
           <p class="small" style="color:#555;margin-top:.5rem;">Limited to 5 generations per day.</p>`}
         </div>
       </div>
-      ${AI_REPORT_SCRIPT}
+      ${renderSafetyWidget('/login')}
       <!-- Section 5: AI Chronicle Submission -->
       <div class="ps-section" id="chronicleSection">
         <div class="ps-section-hdr" onclick="this.nextElementSibling.classList.toggle('open')">
@@ -10743,7 +10707,7 @@ function renderProfileSetupPage(profile) {
       window.psPhotoUpload = async function(btn) {
         var form = document.getElementById('sectionPhoto');
         var fileInput = form.querySelector('input[type=file]');
-        if (!fileInput.files.length) { alert('Please select a photo first.'); return; }
+        if (!fileInput.files.length) { atmNotify('Please select a photo first.', 'error'); return; }
         btn.disabled = true; btn.textContent = 'Uploading...';
         var fd = new FormData();
         fd.append('photo', fileInput.files[0]);
@@ -10765,7 +10729,7 @@ function renderProfileSetupPage(profile) {
 
       window.psGenerateAI = async function(btn) {
         var consentEl = document.getElementById('aiGenConsent');
-        if (!consentEl || !consentEl.checked) { alert('Please tick the box to agree to send your profile details to OpenAI first.'); return; }
+        if (!consentEl || !consentEl.checked) { atmNotify('Please tick the box to agree to send your profile details to OpenAI first.', 'error'); return; }
         var origText = btn.textContent;
         btn.disabled = true; btn.textContent = 'Generating...';
         var msgEl = document.getElementById('aiGenMsg');
@@ -10812,9 +10776,9 @@ function renderProfileSetupPage(profile) {
         var form = document.getElementById('sectionChronicle');
         var storyType = form.querySelector('[name=story_type]').value;
         var rawText = form.querySelector('[name=raw_text]').value.trim();
-        if (!rawText || rawText.length < 30) { alert('Please write at least a brief story (30+ characters).'); return; }
+        if (!rawText || rawText.length < 30) { atmNotify('Please write at least a brief story (30+ characters).', 'error'); return; }
         var chronConsent = document.getElementById('chronicleConsent');
-        if (!chronConsent || !chronConsent.checked) { alert('Please tick the box to agree to send your story to OpenAI first.'); return; }
+        if (!chronConsent || !chronConsent.checked) { atmNotify('Please tick the box to agree to send your story to OpenAI first.', 'error'); return; }
         btn.disabled = true; btn.textContent = 'Generating Rewrites...';
         var msgEl = document.getElementById('chronicleMsg');
         msgEl.textContent = ''; msgEl.classList.remove('show');
@@ -10877,7 +10841,7 @@ function renderProfileSetupPage(profile) {
           if (!r.ok) throw new Error(d.error || 'Error selecting rewrite');
           el.insertAdjacentHTML('afterend', '<p style="font-size:.7rem;color:var(--green);margin-top:.5rem;">✓ Submitted for review. The ATMNOPIN crew will publish it if approved.</p>');
           document.querySelectorAll('.ai-rewrite-option').forEach(function(o) { o.style.pointerEvents = 'none'; });
-        } catch(e) { alert(e.message); }
+        } catch(e) { atmNotify(e.message || 'Something went wrong. Please try again.', 'error'); }
       };
 
       window.psSubmitProfile = async function(btn) {
@@ -10898,7 +10862,7 @@ function renderProfileSetupPage(profile) {
         } catch(e) {
           btn.disabled = false;
           btn.textContent = 'Submit My Profile for Review →';
-          alert(e.message || 'Submit failed. Please try again.');
+          atmNotify(e.message || 'Submit failed. Please try again.', 'error');
         }
       };
     })();
@@ -12944,7 +12908,7 @@ function renderAIFirstProfilePage(species) {
     <p class="atm-status" id="authStatus" role="status" aria-live="polite"></p>
   </section>
   ${AUTH_CLIENT_SCRIPT}
-  ${AI_REPORT_SCRIPT}
+  ${renderSafetyWidget('/login?next=/ai-profile-generator')}
   <script>
   (function () {
     var HAS_SPECIES = ${species.length ? 'true' : 'false'};
@@ -13834,7 +13798,9 @@ const SAFETY_WIDGET_CSS = `<style>
   .cm-menu-list button, .atm-safety-link { background: none; border: 0; border-radius: 0; color: var(--offwhite); font: inherit; font-size: .75rem; letter-spacing: .04em; text-transform: none; text-align: left; padding: .6rem .8rem; cursor: pointer; }
   .cm-menu-list button:hover, .cm-menu-list button:focus-visible { background: rgba(0,200,83,.08); outline: none; }
   .atm-safety-link { padding: .3rem 0; color: var(--gray); text-decoration: underline; }
-  dialog.atm-report { max-width: 26rem; width: calc(100% - 2rem); background: var(--page-bg, var(--black)); color: var(--offwhite); border: 1px solid var(--green-dim); padding: 1.1rem; }
+  dialog.atm-report { max-width: 26rem; width: calc(100% - 2rem); max-height: calc(100% - 2rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); overflow-y: auto; background: var(--page-bg, var(--black)); color: var(--offwhite); border: 1px solid var(--green-dim); padding: 1.1rem; }
+  dialog.atm-report fieldset[hidden] { display: none; }
+  dialog.atm-report .atm-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   dialog.atm-report::backdrop { background: rgba(0,0,0,.7); }
   dialog.atm-report h2 { font-family: 'Bebas Neue', sans-serif; font-weight: 400; font-size: 1.5rem; letter-spacing: .05em; margin: 0 0 .5rem; color: var(--offwhite); }
   dialog.atm-report label { display: flex; gap: .5rem; align-items: center; text-transform: none; letter-spacing: 0; font-size: .82rem; color: var(--offwhite); margin: .3rem 0; }
@@ -13846,18 +13812,67 @@ const SAFETY_WIDGET_CSS = `<style>
   dialog.atm-report p.atm-report-note { font-size: .7rem; color: var(--gray); margin-top: .4rem; }
 </style>`;
 
+// Inline, non-blocking notice for app-accessible pages, used instead of native alerts:
+// native dialogs can freeze the iOS app's web view (docs/mobile/NATIVE-DIALOG-RISKS.md).
+// atmNotify(message, 'error' | 'ok'): one live region, announced to screen
+// readers (assertive for errors), dismissible, above the home indicator.
+const ATM_NOTIFY_SCRIPT = `<style>
+  .atm-notice { position: fixed; left: 1rem; right: 1rem; bottom: calc(1rem + env(safe-area-inset-bottom, 0px)); z-index: 9999; max-width: 30rem; margin: 0 auto; display: flex; gap: .75rem; align-items: flex-start; background: var(--black); color: var(--offwhite); border: 1px solid var(--green-dim); padding: .8rem 1rem; font: .8rem/1.45 'DM Mono', monospace; box-shadow: 0 6px 24px rgba(0,0,0,.6); }
+  .atm-notice[hidden] { display: none; }
+  .atm-notice.atm-notice-error { border-color: var(--gold); }
+  .atm-notice-text { flex: 1 1 auto; }
+  .atm-notice-close { flex: 0 0 auto; background: none; border: 1px solid var(--green-dim); color: var(--offwhite); font: inherit; font-size: .7rem; padding: .3rem .6rem; cursor: pointer; border-radius: 0; }
+  .atm-notice-close:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+</style>
+<script>
+(function () {
+  if (window.atmNotify) return;
+  var box = null, text = null, timer = null;
+  function ensure() {
+    if (box) return;
+    box = document.createElement('div');
+    box.className = 'atm-notice'; box.id = 'atmNotice'; box.hidden = true;
+    box.setAttribute('role', 'status'); box.setAttribute('aria-live', 'polite');
+    text = document.createElement('span'); text.className = 'atm-notice-text';
+    var close = document.createElement('button');
+    close.type = 'button'; close.className = 'atm-notice-close'; close.textContent = 'Dismiss';
+    close.addEventListener('click', hide);
+    box.appendChild(text); box.appendChild(close);
+    document.body.appendChild(box);
+  }
+  function hide() { if (box) box.hidden = true; if (timer) { clearTimeout(timer); timer = null; } }
+  window.atmNotify = function (message, kind) {
+    ensure();
+    var isError = kind === 'error';
+    box.className = 'atm-notice' + (isError ? ' atm-notice-error' : '');
+    box.setAttribute('aria-live', isError ? 'assertive' : 'polite');
+    text.textContent = '';
+    box.hidden = false;
+    setTimeout(function () { text.textContent = String(message || ''); }, 30);
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(hide, isError ? 15000 : 8000);
+  };
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && box && !box.hidden && !document.querySelector('dialog[open]')) hide(); });
+})();
+</script>`;
+
+// Report + block dialogs shared by every app-accessible page that offers
+// reporting. Kinds: Fish Tank / profile items ([data-report-url], sign-in),
+// Rail posts ([data-report-url][data-report-kind="rail"], anonymous) and AI
+// results ([data-ai-report], anonymous). Include once per page.
 function renderSafetyWidget(loginUrl) {
-  const reasons = Object.entries(CONTENT_REPORT_REASONS)
-    .map(([k, v], i) => `<label><input type="radio" name="reason" value="${k}"${i === 0 ? ' required' : ''} /> ${escapeHtml(v)}</label>`).join('');
-  return `${SAFETY_WIDGET_CSS}
-  <dialog class="atm-report" id="atmReportDlg" aria-labelledby="atmReportTitle">
+  const radios = (obj) => Object.entries(obj)
+    .map(([k, v], i) => `<label><input type="radio" name="reason" value="${escapeHtml(k)}"${i === 0 ? ' required' : ''} /> ${escapeHtml(v)}</label>`).join('');
+  return `${SAFETY_WIDGET_CSS}${ATM_NOTIFY_SCRIPT}
+  <dialog class="atm-report" id="atmReportDlg" aria-labelledby="atmReportTitle" aria-describedby="atmReportNote">
     <form method="dialog" id="atmReportForm">
       <h2 id="atmReportTitle">Report content</h2>
-      <p class="atm-report-note">Why are you reporting this? Reports are confidential and reviewed by our moderators within 24 hours.</p>
-      <fieldset style="border:0;padding:0;margin:.4rem 0 0;">${reasons}</fieldset>
+      <p class="atm-report-note" id="atmReportNote">Why are you reporting this? Reports are confidential and reviewed by our moderators within 24 hours.</p>
+      <fieldset id="atmReasonsCommunity" style="border:0;padding:0;margin:.4rem 0 0;"><legend class="atm-sr">Reason</legend>${radios(CONTENT_REPORT_REASONS)}</fieldset>
+      <fieldset id="atmReasonsRail" hidden disabled style="border:0;padding:0;margin:.4rem 0 0;"><legend class="atm-sr">Reason</legend>${radios(RAIL_REPORT_TYPES)}</fieldset>
       <label for="atmReportDetails" style="display:block;margin-top:.6rem;">Details (optional)</label>
       <input id="atmReportDetails" type="text" maxlength="${CONTENT_REPORT_DETAILS_MAX}" autocomplete="off" />
-      <p class="atm-report-msg" id="atmReportMsg" role="status"></p>
+      <p class="atm-report-msg" id="atmReportMsg" role="status" aria-live="polite"></p>
       <div class="atm-report-row">
         <button type="button" class="secondary" id="atmReportCancel">Cancel</button>
         <button type="submit" id="atmReportSend">Send report</button>
@@ -13868,7 +13883,7 @@ function renderSafetyWidget(loginUrl) {
   <dialog class="atm-report" id="atmBlockDlg" aria-labelledby="atmBlockTitle" aria-describedby="atmBlockText">
     <form method="dialog" id="atmBlockForm">
       <h2 id="atmBlockTitle">Block <span id="atmBlockName"></span>?</h2>
-      <p class="atm-report-note" id="atmBlockText">You won\u2019t see their Fish Tank posts or replies. You can unblock them from My ATM.</p>
+      <p class="atm-report-note" id="atmBlockText">You won’t see their Fish Tank posts or replies. You can unblock them from My ATM.</p>
       <p class="atm-report-msg" id="atmBlockMsg" role="status" aria-live="polite"></p>
       <div class="atm-report-row">
         <button type="button" class="secondary" id="atmBlockCancel">Cancel</button>
@@ -13883,8 +13898,12 @@ function renderSafetyWidget(loginUrl) {
     var form = document.getElementById('atmReportForm');
     var msg = document.getElementById('atmReportMsg');
     var sendBtn = document.getElementById('atmReportSend');
+    var cancelBtn = document.getElementById('atmReportCancel');
     var blockBtn = document.getElementById('atmReportBlock');
-    var current = null;
+    var details = document.getElementById('atmReportDetails');
+    var reasonSets = { community: document.getElementById('atmReasonsCommunity'), rail: document.getElementById('atmReasonsRail') };
+    var current = null, reportBusy = false, reportReturnFocus = null;
+    function notify(m, kind) { if (window.atmNotify) window.atmNotify(m, kind); }
     function post(url, body) {
       return fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) })
         .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { return { status: r.status, ok: r.ok, data: d || {} }; }); });
@@ -13896,10 +13915,31 @@ function renderSafetyWidget(loginUrl) {
     }
     function openModal(d) { if (d.showModal) { if (!d.open) d.showModal(); } else d.setAttribute('open', ''); }
     function closeModal(d) { if (d.close) { if (d.open) d.close(); } else d.removeAttribute('open'); }
-    function openDlg() { openModal(dlg); }
-    function closeDlg() { closeModal(dlg); }
-    // Block confirmation is an in-page dialog, not window.confirm(): in the iOS
-    // app WebKit can leave confirm() unanswered after a relaunch, freezing the page.
+    function restoreFocus(el) { if (el && document.contains(el) && el.focus && !(el.closest && el.closest('dialog:not([open])'))) el.focus(); }
+    // Report dialog (no native prompt or alert dialogs: see NATIVE-DIALOG-RISKS.md).
+    function openReport(cfg, trigger) {
+      current = cfg; reportBusy = false;
+      form.reset(); msg.textContent = '';
+      sendBtn.hidden = false; sendBtn.disabled = false; cancelBtn.disabled = false; cancelBtn.textContent = 'Cancel'; blockBtn.hidden = true;
+      Object.keys(reasonSets).forEach(function (k) { var on = cfg.kind === k; reasonSets[k].hidden = !on; reasonSets[k].disabled = !on; });
+      document.getElementById('atmReportTitle').textContent = cfg.kind === 'ai' ? 'Report AI result' : (cfg.kind === 'rail' ? 'Report Rail post' : 'Report content');
+      document.getElementById('atmReportNote').textContent = cfg.kind === 'ai'
+        ? 'Tell our moderators what is wrong with this AI-generated content. Reports are reviewed within 24 hours.'
+        : 'Why are you reporting this? Reports are confidential and reviewed by our moderators within 24 hours.';
+      reportReturnFocus = trigger || document.activeElement;
+      openModal(dlg);
+      var first = reasonSets[cfg.kind] ? reasonSets[cfg.kind].querySelector('input') : details;
+      if (first) first.focus();
+    }
+    function endReport() {
+      if (reportBusy) return;
+      closeModal(dlg); current = null;
+      restoreFocus(reportReturnFocus); reportReturnFocus = null;
+    }
+    cancelBtn.addEventListener('click', endReport);
+    dlg.addEventListener('cancel', function (e) { e.preventDefault(); endReport(); });
+    // Block confirmation is an in-page dialog, not a native confirm dialog: in the iOS
+    // app WebKit can leave a native dialog unanswered after a relaunch, freezing the page.
     var bDlg = document.getElementById('atmBlockDlg');
     var bForm = document.getElementById('atmBlockForm');
     var bMsg = document.getElementById('atmBlockMsg');
@@ -13911,24 +13951,25 @@ function renderSafetyWidget(loginUrl) {
       blockTarget = username; blockDone = done || null;
       document.getElementById('atmBlockName').textContent = '@' + username;
       bMsg.textContent = ''; bConfirm.disabled = false; bCancel.disabled = false;
-      blockReturnFocus = document.activeElement;
-      closeDlg();
+      // From the report dialog, return focus to what opened that dialog.
+      blockReturnFocus = dlg.contains(document.activeElement) ? reportReturnFocus : document.activeElement;
+      closeModal(dlg); current = null;
       openModal(bDlg);
       bCancel.focus();
     }
     function endBlock() {
       closeModal(bDlg);
       blockTarget = null; blockDone = null;
-      if (blockReturnFocus && document.contains(blockReturnFocus) && blockReturnFocus.focus) blockReturnFocus.focus();
+      restoreFocus(blockReturnFocus);
       blockReturnFocus = null;
     }
     bCancel.addEventListener('click', function () { if (!blockBusy) endBlock(); });
     // Esc closes a modal dialog; don't let it close one mid-request.
-    bDlg.addEventListener('cancel', function (e) { if (blockBusy) e.preventDefault(); else { e.preventDefault(); endBlock(); } });
+    bDlg.addEventListener('cancel', function (e) { e.preventDefault(); if (!blockBusy) endBlock(); });
     bForm.addEventListener('submit', function (e) {
       e.preventDefault();
       if (blockBusy || !blockTarget) return;
-      blockBusy = true; bConfirm.disabled = true; bCancel.disabled = true; bMsg.textContent = 'Blocking\u2026';
+      blockBusy = true; bConfirm.disabled = true; bCancel.disabled = true; bMsg.textContent = 'Blocking…';
       var done = blockDone;
       post('/api/community/users/' + encodeURIComponent(blockTarget) + '/block').then(function (res) {
         if (!res.ok) {
@@ -13944,16 +13985,25 @@ function renderSafetyWidget(loginUrl) {
         bMsg.textContent = 'Network error. Please try again.';
       });
     });
+    var unblockBusy = false;
     document.addEventListener('click', function (e) {
-      var t = e.target.closest ? e.target : null;
+      var t = e.target && e.target.closest ? e.target : null;
       if (!t) return;
       var r = t.closest('[data-report-url]');
       if (r) {
         e.preventDefault();
         var menu = r.closest('details'); if (menu) menu.open = false;
-        current = { url: r.getAttribute('data-report-url'), user: r.getAttribute('data-report-user') || '' };
-        form.reset(); msg.textContent = ''; sendBtn.hidden = false; sendBtn.disabled = false; blockBtn.hidden = true;
-        openDlg();
+        openReport({ kind: r.getAttribute('data-report-kind') === 'rail' ? 'rail' : 'community', url: r.getAttribute('data-report-url'), user: r.getAttribute('data-report-user') || '' }, r);
+        return;
+      }
+      var ai = t.closest('[data-ai-report]');
+      if (ai) {
+        e.preventDefault();
+        var src = document.querySelector(ai.getAttribute('data-ai-report-target') || '');
+        var text = src ? ((src.tagName === 'TEXTAREA' || src.tagName === 'INPUT') ? src.value : src.innerText) : '';
+        text = String(text || '').trim();
+        if (!text) { notify('There is no AI result to report yet.', 'error'); return; }
+        openReport({ kind: 'ai', url: '/api/ai/report', feature: ai.getAttribute('data-ai-report'), content: text.slice(0, 4000), user: '' }, ai);
         return;
       }
       var b = t.closest('[data-block-user]');
@@ -13961,26 +14011,35 @@ function renderSafetyWidget(loginUrl) {
       var u = t.closest('[data-unblock-user]');
       if (u) {
         e.preventDefault();
+        if (unblockBusy) return;
+        unblockBusy = true; u.disabled = true;
         post('/api/community/users/' + encodeURIComponent(u.getAttribute('data-unblock-user')) + '/unblock').then(function (res) {
-          if (!res.ok) { if (!authRedirect(res)) window.alert(res.data.error || 'Could not unblock.'); return; }
+          if (!res.ok) { unblockBusy = false; u.disabled = false; if (!authRedirect(res)) notify(res.data.error || 'Could not unblock. Please try again.', 'error'); return; }
           window.location.reload();
-        });
+        }).catch(function () { unblockBusy = false; u.disabled = false; notify('Network error. Please try again.', 'error'); });
       }
     });
-    document.getElementById('atmReportCancel').addEventListener('click', closeDlg);
     blockBtn.addEventListener('click', function () { if (current && current.user) block(current.user); });
     form.addEventListener('submit', function (e) {
       e.preventDefault();
-      if (!current) return;
-      var picked = form.querySelector('input[name=reason]:checked');
-      if (!picked) { msg.textContent = 'Pick a reason.'; return; }
-      sendBtn.disabled = true; msg.textContent = 'Sending…';
-      post(current.url, { reason: picked.value, details: document.getElementById('atmReportDetails').value }).then(function (res) {
-        if (!res.ok) { sendBtn.disabled = false; if (authRedirect(res)) return; msg.textContent = res.data.error || 'Could not send your report.'; return; }
+      if (!current || reportBusy) return;
+      var cfg = current, body;
+      var note = details.value;
+      if (cfg.kind === 'ai') body = { feature: cfg.feature, content: cfg.content, details: note };
+      else {
+        var picked = reasonSets[cfg.kind].querySelector('input[name=reason]:checked');
+        if (!picked) { msg.textContent = 'Pick a reason.'; return; }
+        body = cfg.kind === 'rail' ? { reportType: picked.value, details: note } : { reason: picked.value, details: note };
+      }
+      reportBusy = true; sendBtn.disabled = true; cancelBtn.disabled = true; msg.textContent = 'Sending…';
+      post(cfg.url, body).then(function (res) {
+        reportBusy = false; cancelBtn.disabled = false;
+        if (!res.ok) { sendBtn.disabled = false; if (authRedirect(res)) return; msg.textContent = res.data.error || 'Could not send your report. Please try again.'; return; }
         msg.textContent = res.data.already_reported ? 'You already reported this. Our moderators will review it.' : (res.data.message || 'Thanks for your report.');
-        sendBtn.hidden = true;
-        if (current.user) { blockBtn.textContent = 'Also block @' + current.user; blockBtn.hidden = false; }
-      }).catch(function () { sendBtn.disabled = false; msg.textContent = 'Network error. Please try again.'; });
+        sendBtn.hidden = true; cancelBtn.textContent = 'Close';
+        if (cfg.user) { blockBtn.textContent = 'Also block @' + cfg.user; blockBtn.hidden = false; }
+        cancelBtn.focus();
+      }).catch(function () { reportBusy = false; sendBtn.disabled = false; cancelBtn.disabled = false; msg.textContent = 'Network error. Please try again.'; });
     });
   })();
   </script>`;

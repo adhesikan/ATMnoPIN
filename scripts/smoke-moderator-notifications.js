@@ -275,8 +275,10 @@ async function main() {
   await settle();
   check('first attempt failed: queued for retry (attempt 1)', count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = ? AND status = 'retry' AND attempts = 1", `community_post:${p3.id}`) === 1);
   check('backoff: base, 4x, 16x', app.moderatorRetryDelayMs(1) === 20 && app.moderatorRetryDelayMs(2) === 80 && app.moderatorRetryDelayMs(3) === 320);
+  process.env.MODERATOR_EMAIL_RETRY_MS = '600000'; // deterministic "too early", whatever the DB speed
   await app.runModeratorNotificationSweep();
   check('sweep before the backoff has passed: nothing sent', okSent().length === n0);
+  process.env.MODERATOR_EMAIL_RETRY_MS = '20';
   await new Promise((r2) => setTimeout(r2, 40));
   const sweeps = await Promise.all([app.runModeratorNotificationSweep(), app.runModeratorNotificationSweep()]);
   check('two concurrent sweeps: retried once, then sent (one email)', okSent().length === n0 + 1 && sweeps.reduce((t, x) => t + x.processed, 0) === 1
@@ -286,7 +288,7 @@ async function main() {
   const failedBefore = sent.filter((x) => x.failed).length;
   r = await request('POST', `/api/community/posts/${p4.id}/report`, { cookie: erin.cookie, body: { reason: 'violence' } });
   await settle();
-  for (let i = 0; i < 6; i++) { await new Promise((r2) => setTimeout(r2, 20 * Math.pow(4, i) + 10)); await app.runModeratorNotificationSweep(); }
+  for (let i = 0; i < app.MODERATOR_EMAIL_MAX_ATTEMPTS; i++) { await new Promise((r2) => setTimeout(r2, 20 * Math.pow(4, i) + 30)); await app.runModeratorNotificationSweep(); }
   check('provider down: report saved; bounded retries, then failed_final', r.status === 200 && count('SELECT COUNT(*) AS n FROM content_reports WHERE target_id = ?', p4.id) === 1
     && count("SELECT COUNT(*) AS n FROM moderator_notifications WHERE dedupe_key = ? AND status = 'failed_final' AND attempts = ?", `community_post:${p4.id}`, app.MODERATOR_EMAIL_MAX_ATTEMPTS) === 1
     && sent.filter((x) => x.failed).length - failedBefore === app.MODERATOR_EMAIL_MAX_ATTEMPTS, String(sent.filter((x) => x.failed).length - failedBefore));
