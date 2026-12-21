@@ -166,6 +166,18 @@ shrink on iOS).
   nothing billed). This is infrastructure (runner capacity for the image), not
   a test result. githubstatus.com showed no incident. Report it and wait for
   approval before re-running.
+- Allocation failed again in run 50916862212 (2026-12-21 22:40 UTC). Two of
+  the three xcode-27 jobs that day weren't acquired, while every run on 15–16
+  December was. The one that ran used image `xcode-27-arm64 20261216.0451.1`;
+  runner-images issue #15553 reports that image pinning runners at very high
+  load once a simulator boots. That may explain the reduced capacity, but it's
+  unconfirmed. **There is no standard fallback:** as of 2026-12-21 only
+  `xcode-27` ships Xcode 27.x and iOS 27 simulators (`macos-26`: Xcode up to
+  26.6, iOS 26.x; `macos-15`: Xcode up to 26.3, iOS up to 26.2), and
+  `xcode-27-xlarge` is a paid larger runner. For accelerator pipelines that
+  need the newest Xcode, budget for allocation gaps: run at quieter hours,
+  allow time to re-run with approval, or provision a paid or self-hosted
+  fallback ahead of time.
 
 Each run costs about 25–30 macOS runner minutes for two devices. Find the cause
 from artifacts (screenshots, results.jsonl, logs, video) before pushing again, and
