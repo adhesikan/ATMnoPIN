@@ -89,6 +89,23 @@ shrink on iOS).
   for flows that matter in a WebView app (use an in-page `<dialog>`). Run the
   scenarios that use native UI **after a relaunch**, not only on first launch.
   Test a full sequence, not only isolated scenarios: the short subset hid this.
+  **Resolution (ATMwithNoPIN, `fix/block-confirm-dialog` @ 16c62b1):** Block
+  now uses an in-page `<dialog>` that reuses the Report dialog pattern
+  (labelled, focus on Cancel, Escape/Cancel send nothing, Confirm disabled
+  while the request runs, errors shown inline). Locally: 12 smoke suites pass,
+  plus 132/132 browser checks across Chromium, Firefox and WebKit, desktop,
+  phone emulation and the app's user agent, with no native dialogs fired.
+  **Simulator verification is still pending:** run 50895810205 never got a
+  runner (below). The rest of the app's `alert()`/`prompt()` use is tracked in
+  `docs/mobile/NATIVE-DIALOG-RISKS.md`. The Rail's report `prompt()` comes
+  first.
+- **Prove what the simulator is testing.** Fail the dialog scenario unless
+  `location.origin` is the CI server and the page contains the new markup, and
+  log the commit and sha256 of the `server.js` being served. A WebView app can
+  just as easily be pointed at production.
+- **Keep repeat coverage optional.** Relaunch-then-block rounds sit behind a
+  dispatch input (`relaunch_block_repeat`), so the standard suite's scenario
+  count (24) stays comparable from run to run.
 - Capacitor iOS answers bridge calls only from **https** allowNavigation hosts.
   The CI site must be https, with a throwaway CA added through
   `simctl keychain add-root-cert`.
@@ -112,7 +129,21 @@ shrink on iOS).
   runtimes (iPhone SE) don't, and a tap above the sheet doesn't always dismiss
   it. Swipe the sheet down, then tap outside it as a fallback.
 
-## 5. Cost
+## 5. Cost and runner availability
+
+- Check the billing class before estimating cost. `xcode-27` is the
+  **standard** GitHub-hosted label (`xcode-27-xlarge` is the larger runner),
+  and standard runners are free in public repositories. The runs-timing API
+  returned `billable: {}` for every run. Larger runners need a Team or
+  Enterprise organization, so a user-owned repo can't be using one. Larger
+  arm64 macOS (`macos_xl`) is $0.102/min. Cap each job with a
+  `timeout-minutes` expression (25 for a subset, 50 for a full run) so the
+  worst case is bounded.
+- **"The job was not acquired by Runner of type hosted even after multiple
+  attempts"** (run 50895810205, 2026-12-21, 15 min queued, no steps ran,
+  nothing billed). This is infrastructure (runner capacity for the image), not
+  a test result. githubstatus.com showed no incident. Report it and wait for
+  approval before re-running.
 
 Each run costs about 25–30 macOS runner minutes for two devices. Find the cause
 from artifacts (screenshots, results.jsonl, logs, video) before pushing again, and
