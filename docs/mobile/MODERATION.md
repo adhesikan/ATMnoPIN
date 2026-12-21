@@ -8,8 +8,9 @@ Each newly reported item emails the moderators right away: Fish Tank posts and r
 
 - **Who gets it:** `MODERATOR_EMAIL` in Railway (comma-separated, up to 5). If it isn't set, `ADMIN_EMAIL` gets it. It is sent from `AUTH_EMAIL_FROM` with the existing Resend key, so no new service is needed.
 - **No duplicates:** one email per item while it's open, however many people report it. After you **Remove** or **Dismiss** it, a new report emails again, including one from the same member who reported it before (their earlier report is reopened). Rail posts: at most one email per post per day.
-- **Limits:** at most 20 emails an hour. Anything beyond that still shows in the dashboard count.
-- **Failures:** a failed email is retried once a minute later. Reports are always saved, whether or not the email goes out. The dashboard banner shows "FAILED in 24 h" if alerts aren't getting through.
+- **Limits:** at most 20 emails an hour. Alerts beyond that wait and go out when there is room ("waiting (hourly limit)" on the banner); after 24 hours of waiting they are marked undelivered. The dashboard count always shows every open report.
+- **Failures:** a failed email is retried up to 3 more times, after about 1, 4 and 16 minutes. If it still fails it is marked undelivered ("UNDELIVERED (gave up)" on the banner), and the next report of that item tries again. Reports are always saved, whether or not the email goes out. Occasionally the same alert can arrive twice (for example after a timeout); email delivery is not guaranteed exactly once, so always work from the dashboard, not the inbox.
+- **Rail reports** are anonymous (no sign-in). Each person can report a Rail post once a day; reports of posts that are not published are refused. Reporters are recorded only as a keyed fingerprint, never an IP address.
 - **The dashboard banner** at the top of `/admin` shows the open report count, how old the oldest is (highlighted after 24 h), Rail reports from the last 7 days, and whether email alerts are on.
 
 ## Every day (once, same time each day)
