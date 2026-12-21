@@ -222,8 +222,12 @@ const https = require('https');
 const tls = process.env.CI_TLS_CERT && process.env.CI_TLS_KEY
   ? { cert: fs.readFileSync(process.env.CI_TLS_CERT), key: fs.readFileSync(process.env.CI_TLS_KEY) }
   : null;
+const { applyCiServerTimeouts } = require('./ci-server-timeouts.cjs');
 const dispatch = app.server.listeners('request')[0];
-if (tls) https.createServer(tls, (req, res) => dispatch.call(app.server, req, res)).listen(Number(process.env.HTTPS_PORT || 3443));
+// Idle keep-alive sockets stay open for 120 s (Node's default is 5 s), so the
+// XCUITest runner's pooled connection is not closed under it between scenarios.
+applyCiServerTimeouts(app.server);
+if (tls) applyCiServerTimeouts(https.createServer(tls, (req, res) => dispatch.call(app.server, req, res))).listen(Number(process.env.HTTPS_PORT || 3443));
 const foreignHandler = (req, res) => {
   const ua = String(req.headers['user-agent'] || '');
   const p = String(req.url || '').split('?')[0];
@@ -231,7 +235,7 @@ const foreignHandler = (req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(p === '/frame' ? FRAME_PAGE : '<!DOCTYPE html><title>External</title><p>External site (CI probe).</p>');
 };
-(tls ? https.createServer(tls, foreignHandler) : http.createServer(foreignHandler)).listen(FOREIGN_PORT, '127.0.0.1');
+applyCiServerTimeouts(tls ? https.createServer(tls, foreignHandler) : http.createServer(foreignHandler)).listen(FOREIGN_PORT, '127.0.0.1');
 
 (async () => {
   await app.start();

@@ -12,6 +12,8 @@ OUT="${OUT:?}"
 APP_DIR="${APP_DIR:-mobile}"
 DEMO_SECONDS="${DEMO_SECONDS:-150}"
 mkdir -p "$OUT"
+# CI control-connection keep-alive regression check (~15 s, no network).
+node "$APP_DIR/scripts/ci-keepalive-check.cjs" || { echo "::error::keep-alive check failed"; exit 1; }
 # What is under test: the app loads https://localhost:3443, served on this runner
 # by this checkout's server.js (never atmwithnopin.com).
 echo "server.js under test: commit $(git rev-parse --short HEAD), sha256 $(shasum -a 256 server.js | cut -c1-12), in-page Block dialog: $(grep -c 'id="atmBlockDlg"' server.js)"

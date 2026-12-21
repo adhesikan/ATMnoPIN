@@ -134,6 +134,15 @@ shrink on iOS).
   requests. Don't blindly retry non-idempotent control calls such as script
   exec. Make scenarios set up their own starting page instead of relying on
   the previous one, so one failure doesn't cascade.
+  **Correction applied (CI only):** `mobile/scripts/ci-server-timeouts.cjs`
+  sets `keepAliveTimeout` 120 s, `headersTimeout` 125 s and `requestTimeout`
+  300 s on every CI listener (the HTTPS control/app server, the external-site
+  probe and the app's own HTTP server). There are no retries, so a real
+  connection failure still fails the scenario. `mobile/scripts/ci-keepalive-check.cjs`
+  is a deterministic regression check (about 13 s, run at the start of every
+  acceptance job). With Node's defaults, the idle socket is closed after 5 s
+  and isn't reused; with the CI settings, it stays open and is reused.
+  `server.js` and the native app are unchanged.
 - **Exec channels race page reloads.** A script sent while the page is
   reloading (e.g. after a form submit that calls `location.reload()`) goes to
   the unloading page and never answers. Wait for the new page load before
