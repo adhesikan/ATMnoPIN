@@ -284,4 +284,4 @@ The standard `xcode-27` runner is the only free GitHub runner with Xcode 27.
 The larger `xcode-27-xlarge` runner needs a GitHub organization on Team or
 Enterprise, which a personal account doesn't have. A separate comparison of
 lasting iOS CI options (an organization with Team, third-party macOS CI,
-cloud-hosted Macs, a self-hosted Mac) will come with the final report.
+cloud-hosted Macs, a self-hosted Mac) is in IOS-CI-ALTERNATIVES.md.
